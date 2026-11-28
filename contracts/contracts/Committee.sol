@@ -8,8 +8,9 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /**
  * @title Committee
  * @notice Isolated escrow and lifecycle contract for a single Committee.fi savings circle.
- * @dev Phase 1.2 Foundation: state layout, initialization invariants, explicit _creator forwarding,
- *      initial collateral deposits, funding deadline/activation, cancellation, and exit refunds.
+ * @dev Implements committee initialization, collateral custody, fixed contributions, round
+ *      settlement with auto-replenishment, 1:1 collateral slashing, default resolution pause
+ *      with voter snapshots, and partial/full self-cure and single-sponsor cure accounting.
  */
 contract Committee is ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -139,6 +140,11 @@ contract Committee is ReentrancyGuard {
     error InsufficientAllowance();
     error ContributionsIncomplete();
     error RoundAlreadySettled();
+    error NotDefaulted();
+    error InvalidCureAmount();
+    error ExceedsShortfall();
+    error SponsorInDefault();
+    error DuplicateSponsor();
 
     // --- Events ---
     event CollateralDeposited(address indexed member, uint256 amount, uint8 depositedCount);
@@ -148,6 +154,22 @@ contract Committee is ReentrancyGuard {
     event ContributionMade(address indexed member, uint8 indexed roundIndex, uint256 amount);
     event RoundSettled(uint8 indexed roundIndex, address indexed recipient, uint256 grossPot, uint256 replenishedCollateral, uint256 claimablePayout);
     event PayoutClaimed(address indexed recipient, uint256 amount);
+    event DefaultResolutionStarted(
+        uint8 indexed roundIndex,
+        uint256 indexed proposalId,
+        uint256 shortfall,
+        uint256 resolutionDeadline,
+        uint8 eligibleVoterCount
+    );
+    event DefaultCured(
+        uint8 indexed roundIndex,
+        address indexed defaulter,
+        address indexed payer,
+        uint256 amount,
+        uint256 remainingMemberShortfall,
+        uint256 remainingRoundShortfall
+    );
+    event CommitteeResumed(uint8 indexed roundIndex, uint256 indexed proposalId);
 
     /**
      * @notice Initializes an isolated Committee escrow instance.
@@ -303,8 +325,8 @@ contract Committee is ReentrancyGuard {
     }
 
     /**
-     * @notice Settles a normal fully-paid round without transferring recipient tokens.
-     * @dev Missed-payment/default handling is intentionally out of scope for this phase.
+     * @notice Settles a fully paid round or processes missed contributions after the deadline.
+     * @dev Successful payouts reallocate tracked liability without transferring recipient tokens.
      */
     function settleRound() external nonReentrant {
         if (status != CommitteeStatus.ACTIVE) revert InvalidState();
@@ -313,10 +335,160 @@ contract Committee is ReentrancyGuard {
         Round storage r = rounds[roundIndex];
         if (r.status != RoundStatus.ACTIVE) revert RoundAlreadySettled();
         if (r.payoutExecuted) revert RoundAlreadySettled();
-        if (r.paidCount != activeMemberCount) revert ContributionsIncomplete();
-        if (r.shortfall != 0) revert InvalidState();
 
-        _finalizeRoundPayout(roundIndex);
+        if (r.paidCount == activeMemberCount) {
+            if (r.shortfall != 0) revert InvalidState();
+            _finalizeRoundPayout(roundIndex);
+            return;
+        }
+
+        if (block.timestamp <= r.deadline) revert ContributionsIncomplete();
+
+        _settleMissedContributions(roundIndex, r);
+        if (r.shortfall == 0) {
+            _finalizeRoundPayout(roundIndex);
+        } else {
+            _startDefaultResolution(roundIndex, r);
+        }
+    }
+
+    /**
+     * @dev Covers unpaid obligations from collateral after the contribution deadline.
+     */
+    function _settleMissedContributions(uint8 roundIndex, Round storage r) internal {
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address member = _payoutOrder[i];
+            if (isExpelled[member] || hasContributed[roundIndex][member]) continue;
+
+            uint256 collateral = lockedCollateral[member];
+            if (collateral >= contributionAmount) {
+                lockedCollateral[member] = collateral - contributionAmount;
+                r.pot += contributionAmount;
+                unallocatedSlashedCollateral[roundIndex][member] += contributionAmount;
+                hasContributed[roundIndex][member] = true;
+                r.paidCount += 1;
+                defaultCount[member] += 1;
+            } else {
+                lockedCollateral[member] = 0;
+                r.pot += collateral;
+                unallocatedSlashedCollateral[roundIndex][member] += collateral;
+
+                uint256 shortfall = contributionAmount - collateral;
+                memberShortfallOwed[roundIndex][member] = shortfall;
+                r.shortfall += shortfall;
+                isDefaulted[member] = true;
+                activeDefaultedCount += 1;
+            }
+        }
+    }
+
+    /**
+     * @dev Pauses an uncovered round and snapshots the voters for its resolution proposal.
+     */
+    function _startDefaultResolution(uint8 roundIndex, Round storage r) internal {
+        status = CommitteeStatus.PAUSED_DEFAULT;
+        r.status = RoundStatus.DEFAULT_RESOLUTION;
+        r.resolutionDeadline = block.timestamp + resolutionDuration;
+
+        uint256 proposalId = ++resolutionProposalId;
+        ResolutionProposal storage proposal = proposals[proposalId];
+        proposal.roundIndex = roundIndex;
+        proposal.recipient = r.recipient;
+        proposal.recipientIsEligible = !isDefaulted[r.recipient];
+        proposal.resolutionDeadline = r.resolutionDeadline;
+
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address member = _payoutOrder[i];
+            if (isMember[member] && !isExpelled[member] && !isDefaulted[member]) {
+                snapshotEligibleVoter[proposalId][member] = true;
+                proposal.eligibleVoterCount += 1;
+            }
+        }
+
+        emit DefaultResolutionStarted(
+            roundIndex,
+            proposalId,
+            r.shortfall,
+            r.resolutionDeadline,
+            proposal.eligibleVoterCount
+        );
+    }
+
+    /**
+     * @notice Cures part or all of an uncovered defaulter's shortfall during DEFAULT_RESOLUTION.
+     * @dev Supports self-cures and at most one distinct non-defaulted external sponsor per defaulter per round.
+     *      Transitions back to ACTIVE when `rounds[r].shortfall` reaches zero without auto-settling.
+     */
+    function cureDefault(address defaulter, uint256 amount) external nonReentrant {
+        uint8 roundIndex = currentRoundIndex;
+        Round storage r = rounds[roundIndex];
+
+        if (status != CommitteeStatus.PAUSED_DEFAULT || r.status != RoundStatus.DEFAULT_RESOLUTION) {
+            revert InvalidState();
+        }
+        if (block.timestamp > r.resolutionDeadline) revert DeadlineExpired();
+        if (defaulter == address(0)) revert ZeroAddress();
+        if (!isDefaulted[defaulter]) revert NotDefaulted();
+        if (amount == 0) revert InvalidCureAmount();
+
+        uint256 owed = memberShortfallOwed[roundIndex][defaulter];
+        if (amount > owed) revert ExceedsShortfall();
+
+        bool isSelfCure = (msg.sender == defaulter);
+        if (!isSelfCure) {
+            if (isDefaulted[msg.sender]) revert SponsorInDefault();
+            address existingSponsor = sponsorAddress[roundIndex][defaulter];
+            if (existingSponsor != address(0) && existingSponsor != msg.sender) {
+                revert DuplicateSponsor();
+            }
+            if (existingSponsor == address(0)) {
+                sponsorAddress[roundIndex][defaulter] = msg.sender;
+            }
+        }
+
+        if (token.allowance(msg.sender, address(this)) < amount) {
+            revert InsufficientAllowance();
+        }
+
+        if (isSelfCure) {
+            unallocatedMemberCure[roundIndex][defaulter] += amount;
+        } else {
+            unallocatedSponsorCure[roundIndex][defaulter] += amount;
+        }
+
+        uint256 remainingMemberShortfall = owed - amount;
+        memberShortfallOwed[roundIndex][defaulter] = remainingMemberShortfall;
+        r.pot += amount;
+        r.shortfall -= amount;
+        totalTrackedLiability += amount;
+
+        if (remainingMemberShortfall == 0) {
+            isDefaulted[defaulter] = false;
+            activeDefaultedCount -= 1;
+            hasContributed[roundIndex][defaulter] = true;
+            r.paidCount += 1;
+            defaultCount[defaulter] += 1;
+        }
+
+        if (r.shortfall == 0) {
+            status = CommitteeStatus.ACTIVE;
+            r.status = RoundStatus.ACTIVE;
+        }
+
+        token.safeTransferFrom(msg.sender, address(this), amount);
+
+        emit DefaultCured(
+            roundIndex,
+            defaulter,
+            msg.sender,
+            amount,
+            remainingMemberShortfall,
+            r.shortfall
+        );
+
+        if (r.shortfall == 0) {
+            emit CommitteeResumed(roundIndex, resolutionProposalId);
+        }
     }
 
     /**
@@ -350,6 +522,9 @@ contract Committee is ReentrancyGuard {
         for (uint8 i = 0; i < memberCount; ++i) {
             address member = _payoutOrder[i];
             unallocatedCash[roundIndex][member] = 0;
+            unallocatedMemberCure[roundIndex][member] = 0;
+            unallocatedSponsorCure[roundIndex][member] = 0;
+            unallocatedSlashedCollateral[roundIndex][member] = 0;
         }
 
         if (replenish > 0) {
