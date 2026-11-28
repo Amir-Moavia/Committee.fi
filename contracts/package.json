@@ -8,6 +8,7 @@
     "clean": "hardhat clean",
     "test": "hardhat test",
     "deploy:fuji": "hardhat run scripts/deployFuji.ts --network fuji",
+    "deploy:committee:fuji": "hardhat run scripts/deployCommitteeOnlyFuji.ts --network fuji",
     "typecheck": "tsc --noEmit",
     "lint:sol": "node -e \"const fs=require('fs'),cp=require('child_process');const hasSol=fs.readdirSync('contracts').some(f=>f.endsWith('.sol'));if(hasSol)cp.execSync('npx solhint \\\"contracts/**/*.sol\\\" --max-warnings 0',{stdio:'inherit'});else console.log('No Solidity files yet; skipping solhint.');\"",
     "lint:ts": "eslint \"**/*.ts\" --config ../eslint.config.mjs",

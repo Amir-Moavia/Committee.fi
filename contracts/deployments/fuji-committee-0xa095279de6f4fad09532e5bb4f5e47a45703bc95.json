@@ -1,0 +1,27 @@
+{
+  "network": "avalanche-fuji",
+  "chainId": 43113,
+  "deployerAddress": "0xAe66CDADe360B9AC6dE8718e6A05aB53f09192A3",
+  "tokenAddress": "0xAD17641da8907976e518c9FcA482373716dDe334",
+  "committeeAddress": "0xA095279DE6F4FAd09532e5bB4F5e47a45703BC95",
+  "transactionHash": "0xfb944ede81106a91615f09ac60864dee2748eb4dd72df4a9fd82cf12f62c38c1",
+  "blockNumber": 61771404,
+  "constructorInputs": {
+    "creator": "0x79AE01017dCD6D0B337caCFc92a5C577645Deb2a",
+    "members": [
+      "0x79AE01017dCD6D0B337caCFc92a5C577645Deb2a",
+      "0xA040985A2F8BdfA5630eae7F83aADE7f2EBa54Af",
+      "0x4d32fe11d19785fc0D07406e865a3F8c2f681a05"
+    ],
+    "payoutOrder": [
+      "0x79AE01017dCD6D0B337caCFc92a5C577645Deb2a",
+      "0xA040985A2F8BdfA5630eae7F83aADE7f2EBa54Af",
+      "0x4d32fe11d19785fc0D07406e865a3F8c2f681a05"
+    ],
+    "contributionAmountBaseUnits": "10000000",
+    "collateralAmountBaseUnits": "20000000",
+    "fundingDurationSeconds": "604800",
+    "roundDurationSeconds": "604800",
+    "resolutionDurationSeconds": "172800"
+  }
+}
