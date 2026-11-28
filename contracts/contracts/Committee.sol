@@ -10,7 +10,8 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
  * @notice Isolated escrow and lifecycle contract for a single Committee.fi savings circle.
  * @dev Implements committee initialization, collateral custody, fixed contributions, round
  *      settlement with auto-replenishment, 1:1 collateral slashing, default resolution pause
- *      with voter snapshots, and partial/full self-cure and single-sponsor cure accounting.
+ *      with voter snapshots and voting controls, and partial/full self-cure and single-sponsor
+ *      cure accounting.
  */
 contract Committee is ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -146,6 +147,11 @@ contract Committee is ReentrancyGuard {
     error SponsorInDefault();
     error DuplicateSponsor();
     error ResolutionDeadlineNotExpired();
+    error AlreadyVoted();
+    error PartialSettlementIsBlocked();
+    error ProposalAlreadyExecuted();
+    error StrictMajorityNotReached();
+    error PartialSettlementExecutionUnavailable();
 
     // --- Events ---
     event CollateralDeposited(address indexed member, uint256 amount, uint8 depositedCount);
@@ -175,6 +181,16 @@ contract Committee is ReentrancyGuard {
         uint8 indexed roundIndex,
         uint256 forfeitedPool,
         uint8 eligibleRecipientCount
+    );
+    event PartialSettlementRejected(
+        uint8 indexed roundIndex,
+        uint256 indexed proposalId,
+        address indexed recipient
+    );
+    event CuredRecipientApprovalPending(
+        uint8 indexed roundIndex,
+        uint256 indexed proposalId,
+        address indexed recipient
     );
 
     /**
@@ -492,9 +508,120 @@ contract Committee is ReentrancyGuard {
             r.shortfall
         );
 
+        if (remainingMemberShortfall == 0 && r.shortfall > 0) {
+            uint256 proposalId = resolutionProposalId;
+            ResolutionProposal storage proposal = proposals[proposalId];
+            if (
+                proposal.roundIndex == roundIndex &&
+                proposal.recipient == defaulter &&
+                !proposal.recipientIsEligible &&
+                !proposal.proposalExecuted &&
+                !proposal.partialSettlementBlocked &&
+                _hasStrictMajority(proposal)
+            ) {
+                emit CuredRecipientApprovalPending(roundIndex, proposalId, defaulter);
+            }
+        }
+
         if (r.shortfall == 0) {
             emit CommitteeResumed(roundIndex, resolutionProposalId);
         }
+    }
+
+    /**
+     * @notice Records an immutable vote on the active default-resolution proposal.
+     * @dev Reaching approval does not execute partial settlement; that requires the later
+     *      expulsion and payout integration.
+     */
+    function votePartialSettlement(bool support) external {
+        (uint8 roundIndex, uint256 proposalId) = _requirePendingResolutionProposal();
+        ResolutionProposal storage proposal = proposals[proposalId];
+
+        if (!snapshotEligibleVoter[proposalId][msg.sender]) revert Unauthorized();
+        if (hasVoted[proposalId][msg.sender]) revert AlreadyVoted();
+
+        bool majorityReachedBeforeVote = _hasStrictMajority(proposal);
+        hasVoted[proposalId][msg.sender] = true;
+        votedSupport[proposalId][msg.sender] = support;
+
+        if (support) {
+            proposal.yesVotes += 1;
+            if (msg.sender == proposal.recipient) {
+                proposal.recipientVotedYes = true;
+            }
+        } else {
+            proposal.noVotes += 1;
+            if (proposal.recipientIsEligible && msg.sender == proposal.recipient) {
+                proposal.partialSettlementBlocked = true;
+                emit PartialSettlementRejected(roundIndex, proposalId, proposal.recipient);
+            }
+        }
+
+        if (
+            !majorityReachedBeforeVote &&
+            _hasStrictMajority(proposal) &&
+            !proposal.recipientIsEligible &&
+            !isDefaulted[proposal.recipient]
+        ) {
+            emit CuredRecipientApprovalPending(roundIndex, proposalId, proposal.recipient);
+        }
+    }
+
+    /**
+     * @notice Confirms a majority-approved partial settlement as a cured scheduled recipient.
+     * @dev Execution is intentionally unavailable until the safe expulsion/payout helper exists.
+     */
+    function confirmCuredRecipientPartialSettlement() external view {
+        (, uint256 proposalId) = _requirePendingResolutionProposal();
+        ResolutionProposal storage proposal = proposals[proposalId];
+
+        if (msg.sender != proposal.recipient || proposal.recipientIsEligible) {
+            revert Unauthorized();
+        }
+        if (isDefaulted[msg.sender] || isExpelled[msg.sender]) revert InvalidState();
+        if (!_hasStrictMajority(proposal)) revert StrictMajorityNotReached();
+
+        revert PartialSettlementExecutionUnavailable();
+    }
+
+    /**
+     * @notice Blocks partial settlement at the request of a cured recipient excluded from the snapshot.
+     * @dev This does not block cures or normal settlement after every shortfall is cured.
+     */
+    function rejectCuredRecipientPartialSettlement() external {
+        (uint8 roundIndex, uint256 proposalId) = _requirePendingResolutionProposal();
+        ResolutionProposal storage proposal = proposals[proposalId];
+
+        if (msg.sender != proposal.recipient || proposal.recipientIsEligible) {
+            revert Unauthorized();
+        }
+        if (isDefaulted[msg.sender] || isExpelled[msg.sender]) revert InvalidState();
+
+        proposal.partialSettlementBlocked = true;
+        emit PartialSettlementRejected(roundIndex, proposalId, proposal.recipient);
+    }
+
+    function _requirePendingResolutionProposal()
+        internal
+        view
+        returns (uint8 roundIndex, uint256 proposalId)
+    {
+        if (status != CommitteeStatus.PAUSED_DEFAULT) revert InvalidState();
+
+        roundIndex = currentRoundIndex;
+        Round storage round = rounds[roundIndex];
+        if (round.status != RoundStatus.DEFAULT_RESOLUTION) revert InvalidState();
+
+        proposalId = resolutionProposalId;
+        ResolutionProposal storage proposal = proposals[proposalId];
+        if (proposal.roundIndex != roundIndex) revert InvalidState();
+        if (proposal.proposalExecuted) revert ProposalAlreadyExecuted();
+        if (proposal.partialSettlementBlocked) revert PartialSettlementIsBlocked();
+        if (block.timestamp > round.resolutionDeadline) revert DeadlineExpired();
+    }
+
+    function _hasStrictMajority(ResolutionProposal storage proposal) internal view returns (bool) {
+        return uint256(proposal.yesVotes) * 2 > proposal.eligibleVoterCount;
     }
 
     /**
