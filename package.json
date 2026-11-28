@@ -1,0 +1,27 @@
+{
+  "name": "committee-fi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Committee.fi — Decentralized Rotating Savings Platform on Avalanche Fuji",
+  "scripts": {
+    "contracts:compile": "npm --prefix contracts run compile",
+    "contracts:test": "npm --prefix contracts run test",
+    "contracts:typecheck": "npm --prefix contracts run typecheck",
+    "contracts:lint": "npm --prefix contracts run lint",
+    "lint": "eslint \"contracts/**/*.ts\" \"contracts/**/*.js\" \"backend/src/**/*.ts\" \"frontend/src/**/*.{ts,tsx}\" --no-error-on-unmatched-pattern",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.15.0",
+    "eslint": "^9.15.0",
+    "globals": "^15.12.0",
+    "prettier": "^3.4.1",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.15.0"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "name": "committee-fi-backend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Committee.fi Express API, Standalone Indexer Worker, Financial Health Engine & Gemini AI Adapter",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start:api": "node dist/apiServer.js",
+    "start:indexer": "node dist/indexerWorker.js",
+    "test": "vitest run",
+    "lint": "eslint \"src/**/*.ts\" --config ../eslint.config.mjs --no-error-on-unmatched-pattern"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "ethers": "^6.13.4",
+    "express": "^4.21.1",
+    "express-rate-limit": "^7.4.1",
+    "helmet": "^8.0.0",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.8.3",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/jsonwebtoken": "^9.0.7",
+    "@types/node": "^20.17.6",
+    "@types/supertest": "^6.0.2",
+    "mongodb-memory-server": "^10.1.2",
+    "supertest": "^7.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.6"
+  }
+}

@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
+/**
+ * @title Committee
+ * @notice Isolated escrow and lifecycle contract for a single Committee.fi savings circle.
+ * @dev Phase 1.2 Foundation: state layout, initialization invariants, explicit _creator forwarding,
+ *      initial collateral deposits, funding deadline/activation, cancellation, and exit refunds.
+ */
+contract Committee is ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    uint8 public constant MIN_MEMBERS = 3;
+    uint8 public constant MAX_MEMBERS = 5;
+    uint256 public constant MIN_DURATION = 60 seconds;
+    uint256 public constant MAX_DURATION = 365 days;
+
+    enum CommitteeStatus {
+        FUNDING,
+        ACTIVE,
+        PAUSED_DEFAULT,
+        COMPLETED,
+        DISSOLVED,
+        CANCELLED
+    }
+
+    enum RoundStatus {
+        PENDING,
+        ACTIVE,
+        DEFAULT_RESOLUTION,
+        SETTLED,
+        SKIPPED_EXPELLED,
+        DISSOLVED
+    }
+
+    struct Round {
+        RoundStatus status;
+        address recipient;
+        uint256 startedAt;
+        uint256 deadline;
+        uint256 resolutionDeadline;
+        uint256 pot;
+        uint256 shortfall;
+        bool payoutExecuted;
+        uint8 settledMemberCount;
+        uint8 paidCount;
+    }
+
+    struct ResolutionProposal {
+        uint8 roundIndex;
+        uint8 eligibleVoterCount;
+        uint8 yesVotes;
+        uint8 noVotes;
+        address recipient;
+        bool recipientIsEligible;
+        bool recipientVotedYes;
+        bool curedRecipientConfirmed;
+        bool partialSettlementBlocked;
+        bool proposalExecuted;
+        uint256 resolutionDeadline;
+    }
+
+    // --- Immutable Circle Configuration ---
+    IERC20 public immutable token;
+    address public immutable creator;
+    uint256 public immutable contributionAmount;
+    uint256 public immutable collateralAmount;
+    uint8 public immutable memberCount;
+    uint256 public immutable fundingStartedAt;
+    uint256 public immutable fundingDeadline;
+    uint256 public immutable roundDuration;
+    uint256 public immutable resolutionDuration;
+
+    // --- Mutable Lifecycle & Counter State ---
+    CommitteeStatus public status;
+    uint8 public activeMemberCount;
+    uint8 public expelledMembersCount;
+    uint8 public activeDefaultedCount;
+    uint8 public currentRoundIndex;
+    uint8 public collateralDepositedCount;
+    uint256 public resolutionProposalId;
+    uint256 public totalTrackedLiability;
+
+    address[] private _payoutOrder;
+
+    // --- Member State ---
+    mapping(address => bool) public isMember;
+    mapping(address => bool) public collateralDeposited;
+    mapping(address => bool) public isDefaulted;
+    mapping(address => bool) public isExpelled;
+    mapping(address => bool) public hasReceivedPayout;
+    mapping(address => uint256) public defaultCount;
+
+    // --- Tracked Liability Ledgers ---
+    mapping(address => uint256) public lockedCollateral;
+    mapping(address => uint256) public claimablePayout;
+    mapping(address => uint256) public refundableBalance;
+
+    // --- Round & Unallocated Sub-Ledgers ---
+    mapping(uint8 => Round) public rounds;
+    mapping(uint8 => mapping(address => bool)) public hasContributed;
+    mapping(uint8 => mapping(address => uint256)) public memberShortfallOwed;
+    mapping(uint8 => mapping(address => uint256)) public unallocatedCash;
+    mapping(uint8 => mapping(address => uint256)) public unallocatedMemberCure;
+    mapping(uint8 => mapping(address => uint256)) public unallocatedSponsorCure;
+    mapping(uint8 => mapping(address => uint256)) public unallocatedSlashedCollateral;
+    mapping(uint8 => mapping(address => address)) public sponsorAddress;
+
+    // --- Resolution Proposal Snapshots ---
+    mapping(uint256 => ResolutionProposal) public proposals;
+    mapping(uint256 => mapping(address => bool)) public snapshotEligibleVoter;
+    mapping(uint256 => mapping(address => bool)) public hasVoted;
+    mapping(uint256 => mapping(address => bool)) public votedSupport;
+
+    // --- Custom Errors ---
+    error InvalidToken();
+    error InvalidMemberCount();
+    error ZeroAddress();
+    error DuplicateMember();
+    error CreatorNotMember();
+    error InvalidPayoutOrder();
+    error InvalidContributionAmount();
+    error InvalidCollateralAmount();
+    error InvalidDuration();
+    error Unauthorized();
+    error InvalidState();
+    error FundingDeadlineExpired();
+    error FundingDeadlineNotExpired();
+    error CollateralAlreadyDeposited();
+    error NothingToWithdraw();
+    error InvalidRoundIndex();
+
+    // --- Events ---
+    event CollateralDeposited(address indexed member, uint256 amount, uint8 depositedCount);
+    event CommitteeActivated(uint8 indexed roundIndex, uint256 roundDeadline);
+    event CommitteeCancelled(address indexed cancelledBy, uint256 timestamp);
+    event ExitBalanceWithdrawn(address indexed recipient, uint256 amount);
+
+    /**
+     * @notice Initializes an isolated Committee escrow instance.
+     * @param _token Approved ERC-20 token address (MockUSDC, 6 decimals).
+     * @param _creator Explicit circle creator address (forwarded by CommitteeFactory).
+     * @param members Distinct member addresses (3 to 5).
+     * @param payoutOrder_ Exact 1-to-1 permutation of `members` defining round recipients.
+     * @param _contributionAmount Fixed round contribution `C` (> 0).
+     * @param _collateralAmount Required upfront collateral `K` (`C <= K <= (N - 1) * C`).
+     * @param _fundingDuration Collateral deposit window in seconds.
+     * @param _roundDuration Duration of each active round in seconds.
+     * @param _resolutionDuration Default resolution window in seconds.
+     */
+    constructor(
+        address _token,
+        address _creator,
+        address[] memory members,
+        address[] memory payoutOrder_,
+        uint256 _contributionAmount,
+        uint256 _collateralAmount,
+        uint256 _fundingDuration,
+        uint256 _roundDuration,
+        uint256 _resolutionDuration
+    ) {
+        if (_token == address(0)) revert InvalidToken();
+        if (_creator == address(0)) revert ZeroAddress();
+
+        uint256 len = members.length;
+        if (len < MIN_MEMBERS || len > MAX_MEMBERS) revert InvalidMemberCount();
+        if (payoutOrder_.length != len) revert InvalidPayoutOrder();
+        if (_contributionAmount == 0) revert InvalidContributionAmount();
+
+        uint256 maxCollateral = (len - 1) * _contributionAmount;
+        if (_collateralAmount < _contributionAmount || _collateralAmount > maxCollateral) {
+            revert InvalidCollateralAmount();
+        }
+
+        if (
+            _fundingDuration < MIN_DURATION ||
+            _fundingDuration > MAX_DURATION ||
+            _roundDuration < MIN_DURATION ||
+            _roundDuration > MAX_DURATION ||
+            _resolutionDuration < MIN_DURATION ||
+            _resolutionDuration > MAX_DURATION
+        ) {
+            revert InvalidDuration();
+        }
+
+        bool creatorFound = false;
+        for (uint256 i = 0; i < len; ++i) {
+            address member = members[i];
+            if (member == address(0)) revert ZeroAddress();
+            if (isMember[member]) revert DuplicateMember();
+            isMember[member] = true;
+            if (member == _creator) {
+                creatorFound = true;
+            }
+        }
+        if (!creatorFound) revert CreatorNotMember();
+
+        for (uint256 i = 0; i < len; ++i) {
+            address slotRecipient = payoutOrder_[i];
+            if (slotRecipient == address(0)) revert ZeroAddress();
+            if (!isMember[slotRecipient]) revert InvalidPayoutOrder();
+            for (uint256 j = 0; j < i; ++j) {
+                if (_payoutOrder[j] == slotRecipient) revert InvalidPayoutOrder();
+            }
+            _payoutOrder.push(slotRecipient);
+            rounds[uint8(i)].recipient = slotRecipient;
+            rounds[uint8(i)].status = RoundStatus.PENDING;
+        }
+
+        token = IERC20(_token);
+        creator = _creator;
+        contributionAmount = _contributionAmount;
+        collateralAmount = _collateralAmount;
+        memberCount = uint8(len);
+        activeMemberCount = uint8(len);
+        fundingStartedAt = block.timestamp;
+        fundingDeadline = block.timestamp + _fundingDuration;
+        roundDuration = _roundDuration;
+        resolutionDuration = _resolutionDuration;
+        status = CommitteeStatus.FUNDING;
+    }
+
+    /**
+     * @notice Deposits exact `collateralAmount` for the calling member during FUNDING.
+     * @dev Activates Round 0 automatically once all `memberCount` members have deposited.
+     */
+    function depositCollateral() external nonReentrant {
+        if (status != CommitteeStatus.FUNDING) revert InvalidState();
+        if (!isMember[msg.sender]) revert Unauthorized();
+        if (block.timestamp > fundingDeadline) revert FundingDeadlineExpired();
+        if (collateralDeposited[msg.sender]) revert CollateralAlreadyDeposited();
+
+        collateralDeposited[msg.sender] = true;
+        lockedCollateral[msg.sender] = collateralAmount;
+        collateralDepositedCount += 1;
+        totalTrackedLiability += collateralAmount;
+
+        token.safeTransferFrom(msg.sender, address(this), collateralAmount);
+        emit CollateralDeposited(msg.sender, collateralAmount, collateralDepositedCount);
+
+        if (collateralDepositedCount == memberCount) {
+            status = CommitteeStatus.ACTIVE;
+            rounds[0].status = RoundStatus.ACTIVE;
+            rounds[0].startedAt = block.timestamp;
+            rounds[0].deadline = block.timestamp + roundDuration;
+            emit CommitteeActivated(0, rounds[0].deadline);
+        }
+    }
+
+    /**
+     * @notice Cancels the committee during FUNDING before activation.
+     * @dev Only `creator` may cancel before `fundingDeadline`; any member may cancel after expiry.
+     */
+    function cancelCommittee() external {
+        if (status != CommitteeStatus.FUNDING) revert InvalidState();
+        if (!isMember[msg.sender]) revert Unauthorized();
+        if (block.timestamp <= fundingDeadline && msg.sender != creator) {
+            revert FundingDeadlineNotExpired();
+        }
+
+        status = CommitteeStatus.CANCELLED;
+        emit CommitteeCancelled(msg.sender, block.timestamp);
+    }
+
+    /**
+     * @notice Withdraws all unlocked exit balances in terminal states (COMPLETED, DISSOLVED, CANCELLED).
+     * @dev Non-depositors and already-withdrawn callers revert with `NothingToWithdraw()`.
+     */
+    function withdrawExitBalances() external nonReentrant {
+        if (
+            status != CommitteeStatus.CANCELLED &&
+            status != CommitteeStatus.COMPLETED &&
+            status != CommitteeStatus.DISSOLVED
+        ) {
+            revert InvalidState();
+        }
+
+        uint256 collateralRefund = (isMember[msg.sender] &&
+            !isExpelled[msg.sender] &&
+            !isDefaulted[msg.sender])
+            ? lockedCollateral[msg.sender]
+            : 0;
+        uint256 refund = refundableBalance[msg.sender];
+        uint256 payout = claimablePayout[msg.sender];
+        uint256 total = collateralRefund + refund + payout;
+
+        if (total == 0) revert NothingToWithdraw();
+
+        if (collateralRefund > 0) {
+            lockedCollateral[msg.sender] = 0;
+        }
+        if (refund > 0) {
+            refundableBalance[msg.sender] = 0;
+        }
+        if (payout > 0) {
+            claimablePayout[msg.sender] = 0;
+        }
+        totalTrackedLiability -= total;
+
+        token.safeTransfer(msg.sender, total);
+        emit ExitBalanceWithdrawn(msg.sender, total);
+    }
+
+    /**
+     * @notice Returns unsolicited ERC-20 token balance above `totalTrackedLiability`.
+     */
+    function untrackedSurplus() external view returns (uint256) {
+        uint256 bal = token.balanceOf(address(this));
+        return bal > totalTrackedLiability ? bal - totalTrackedLiability : 0;
+    }
+
+    /**
+     * @notice Canonical summary view for the Financial Health Engine and Indexer Worker.
+     */
+    function getCommitteeSummary()
+        external
+        view
+        returns (
+            CommitteeStatus committeeStatus,
+            uint256 contribution,
+            uint256 collateral,
+            uint8 totalMembers,
+            uint8 currentActiveMembers,
+            uint8 roundIdx,
+            uint256 fundingStart,
+            uint256 fundingEnd,
+            uint256 roundDur,
+            uint256 resolutionDur,
+            uint256 proposalId,
+            address[] memory payoutOrder_
+        )
+    {
+        return (
+            status,
+            contributionAmount,
+            collateralAmount,
+            memberCount,
+            activeMemberCount,
+            currentRoundIndex,
+            fundingStartedAt,
+            fundingDeadline,
+            roundDuration,
+            resolutionDuration,
+            resolutionProposalId,
+            _payoutOrder
+        );
+    }
+
+    /**
+     * @notice Canonical per-member state arrays ordered by `payoutOrder`.
+     */
+    function getAllMembersState()
+        external
+        view
+        returns (
+            address[] memory members,
+            uint256[] memory lockedCollaterals,
+            uint256[] memory claimablePayouts,
+            uint256[] memory refundableBalances,
+            uint256[] memory defaultCounts,
+            bool[] memory defaultedFlags,
+            bool[] memory expelledFlags,
+            bool[] memory receivedPayoutFlags,
+            bool[] memory depositedFlags
+        )
+    {
+        uint256 len = _payoutOrder.length;
+        members = new address[](len);
+        lockedCollaterals = new uint256[](len);
+        claimablePayouts = new uint256[](len);
+        refundableBalances = new uint256[](len);
+        defaultCounts = new uint256[](len);
+        defaultedFlags = new bool[](len);
+        expelledFlags = new bool[](len);
+        receivedPayoutFlags = new bool[](len);
+        depositedFlags = new bool[](len);
+
+        for (uint256 i = 0; i < len; ++i) {
+            address m = _payoutOrder[i];
+            members[i] = m;
+            lockedCollaterals[i] = lockedCollateral[m];
+            claimablePayouts[i] = claimablePayout[m];
+            refundableBalances[i] = refundableBalance[m];
+            defaultCounts[i] = defaultCount[m];
+            defaultedFlags[i] = isDefaulted[m];
+            expelledFlags[i] = isExpelled[m];
+            receivedPayoutFlags[i] = hasReceivedPayout[m];
+            depositedFlags[i] = collateralDeposited[m];
+        }
+    }
+
+    /**
+     * @notice Canonical per-round state view aligned with `payoutOrder`.
+     */
+    function getRoundState(
+        uint8 roundIndex
+    )
+        external
+        view
+        returns (
+            RoundStatus roundStatus,
+            address recipient,
+            uint256 deadline,
+            uint256 resolutionDeadline,
+            uint256 pot,
+            uint256 shortfall,
+            bool payoutExecuted,
+            uint8 settledMemberCount,
+            bool[] memory obligationSatisfiedFlags,
+            uint256[] memory memberShortfalls
+        )
+    {
+        if (roundIndex >= memberCount) revert InvalidRoundIndex();
+
+        Round storage r = rounds[roundIndex];
+        roundStatus = r.status;
+        recipient = r.recipient;
+        deadline = r.deadline;
+        resolutionDeadline = r.resolutionDeadline;
+        pot = r.pot;
+        shortfall = r.shortfall;
+        payoutExecuted = r.payoutExecuted;
+        settledMemberCount = r.settledMemberCount;
+
+        obligationSatisfiedFlags = new bool[](_payoutOrder.length);
+        memberShortfalls = new uint256[](_payoutOrder.length);
+
+        for (uint256 i = 0; i < _payoutOrder.length; ++i) {
+            obligationSatisfiedFlags[i] = hasContributed[roundIndex][_payoutOrder[i]];
+            memberShortfalls[i] = memberShortfallOwed[roundIndex][_payoutOrder[i]];
+        }
+    }
+
+    /**
+     * @notice Canonical resolution proposal view.
+     */
+    function getResolutionProposalState(
+        uint256 proposalId
+    )
+        external
+        view
+        returns (
+            uint8 roundIndex,
+            uint8 eligibleVoterCount,
+            uint8 yesVotes,
+            uint8 noVotes,
+            address recipient,
+            bool recipientIsEligible,
+            bool recipientVotedYes,
+            bool curedRecipientConfirmed,
+            bool partialSettlementBlocked,
+            bool proposalExecuted,
+            uint256 resolutionDeadline
+        )
+    {
+        ResolutionProposal storage p = proposals[proposalId];
+        return (
+            p.roundIndex,
+            p.eligibleVoterCount,
+            p.yesVotes,
+            p.noVotes,
+            p.recipient,
+            p.recipientIsEligible,
+            p.recipientVotedYes,
+            p.curedRecipientConfirmed,
+            p.partialSettlementBlocked,
+            p.proposalExecuted,
+            p.resolutionDeadline
+        );
+    }
+
+    /**
+     * @notice Canonical per-member resolution voting state view.
+     */
+    function getResolutionMemberState(
+        uint256 proposalId,
+        address member
+    ) external view returns (bool isEligibleVoter, bool memberHasVoted, bool support) {
+        return (
+            snapshotEligibleVoter[proposalId][member],
+            hasVoted[proposalId][member],
+            votedSupport[proposalId][member]
+        );
+    }
+}
