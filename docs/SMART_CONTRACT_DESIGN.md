@@ -163,30 +163,59 @@ $$\text{roundPot}[r] \equiv \sum_{m} \text{unallocatedCash}[r][m] + \sum_{d} \le
 | `claimPayout()` | `-out` | `claimablePayout[msg.sender] = 0` | External (`msg.sender`) | `-out` |
 | `withdrawExitBalances()` (`COMPLETED`/`DISSOLVED`/`CANCELLED`) | `-out` | Zero `lockedCollateral` *(if non-defaulted/non-expelled)*, `refundableBalance`, `claimablePayout` | External (`msg.sender`) | `-out` |
 
-### 3.4 Dissolution Eligibility, Forfeited Collateral & Rounding Dust
+#### Liability Conservation Scope & Phase 1.6 Transition Matrix
 
-When round `r` unwinds (`dissolveCommittee()` or recipient-defaulter expulsion), the contract executes this **exact ordered sequence** so forfeiture never depends on cleared flags and no tracked liability can be stranded:
-1. **Capture Forfeitable Collateral & Refund Cash/Cures (Before Clearing Flags):**
-   - For every member `m`, refund `unallocatedCash[r][m]` to `refundableBalance[m]`, `unallocatedMemberCure[r][m]` to `refundableBalance[m]`, and `unallocatedSponsorCure[r][m]` to `refundableBalance[sponsorAddress[r][m]]`.
-   - For each member `m` where `!isExpelled[m] && !isDefaulted[m]` (covered missed payments and fully cured defaults): their `unallocatedSlashedCollateral[r][m]` is **not forfeited** and returns `1:1` to `refundableBalance[m]`.
-   - For each unresolved defaulter `d` (`isDefaulted[d] == true`): capture `forfeitable[d] = unallocatedSlashedCollateral[r][d]` and accumulate `forfeitedPool += forfeitable[d]`.
-2. **Record Historical Default Obligations & Clear Active Default State:**
-   - For each unresolved defaulter `d` (`isDefaulted[d] == true`): increment `defaultCount[d] += 1` (exactly once), archive/clear `memberShortfallOwed[r][d] = 0`, and set `isDefaulted[d] = false`.
+- **A. Implemented & Verified in Phase 1.5 ([Committee.sol](file:///home/amir-moavia/Documents/basecamp/contracts/contracts/Committee.sol)):** `depositCollateral()`, `contribute()`, `_settleMissedContributions()`, `cureDefault()`, `_finalizeRoundPayout()`, `claimPayout()`, and `withdrawExitBalances()` (which already reads and decrements `totalTrackedLiability` for `refundableBalance[msg.sender]`).
+- **B. To Be Implemented in Phase 1.6:** Crediting `refundableBalance` (cash, member cures, `sponsorAddress` sponsor cures, resolved collateral, `forfeitedPool` equal+dust shares, and `E == 0` 1:1 fallback) during recipient-defaulter expulsion, external `dissolveCommittee()`, and immediate internal `_dissolveCommittee()`, as well as partial-settlement expulsion.
+- **C. To Be Proven After Phase 1.6 Implementation:** Full conservation (`token.balanceOf(this) >= totalTrackedLiability` and exact bucket sum equality) across all Phase 1.6 unwind, sponsor-refund, `E == 0`, and exit-withdrawal paths via Hardhat unit and randomized stateful invariant tests.
+
+| Operation / Path | Transfer? | `lockedCollateral` | `roundPot[r]` | `unallocatedCash` | `unallocatedMemberCure` | `unallocatedSponsorCure` | `unallocatedSlashedCollateral` | `claimablePayout` | `refundableBalance` | $\Delta(\text{totalTrackedLiability})$ |
+| :--- | :---: | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :---: |
+| **1. Normal Partial Settlement (`!isDefaulted[R]`)** | **No** *(reallocation)* | `+= replenish` (`R`) | `= 0` | `= 0` | `= 0` | `= 0` | `= 0` | `+= (pot - replenish)` (`R`) | Unchanged | **`0`** |
+| **2. Recipient-Defaulter Expulsion (`isDefaulted[R]`)** | **No** *(reallocation)* | Unchanged | `= 0` | `= 0` *(to payer)* | `= 0` *(to payer)* | `= 0` *(to `sponsorAddress`)* | `= 0` *(non-defaulted to payer; defaulted to `forfeitedPool` -> `E`)* | Unchanged | `+= cash + mCure + sCure(sponsor) + resolved + forfeitedShares(E)` | **`0`** |
+| **3. External `dissolveCommittee()`** | **No** *(reallocation)* | Unchanged *(unlocked on exit if `!isExpelled && !isDefaulted`)* | `= 0` | `= 0` *(to payer)* | `= 0` *(to payer)* | `= 0` *(to `sponsorAddress`)* | `= 0` *(non-defaulted to payer; defaulted to `forfeitedPool` -> `E`, or `1:1` to `d` if `E == 0`)* | Unchanged | `+= cash + mCure + sCure(sponsor) + resolved + (E > 0 ? shares : forfeitable[d])` | **`0`** |
+| **4. Immediate Internal `_dissolveCommittee()` (`< 2` active)** | **No** *(reallocation)* | Unchanged *(unlocked on exit if `!isExpelled && !isDefaulted`)* | `= 0` | `= 0` *(to payer)* | `= 0` *(to payer)* | `= 0` *(to `sponsorAddress`)* | `= 0` *(non-defaulted to payer; defaulted to `forfeitedPool` -> `E`, or `1:1` to `d` if `E == 0`)* | Unchanged | `+= cash + mCure + sCure(sponsor) + resolved + (E > 0 ? shares : forfeitable[d])` | **`0`** |
+| **5. Exit Withdrawals (`claimPayout` / `withdrawExitBalances`)** | **Yes** (`-out` ERC-20) | `= 0` *(on exit if `!isExpelled && !isDefaulted`)* | Unchanged (`0`) | Unchanged (`0`) | Unchanged (`0`) | Unchanged (`0`) | Unchanged (`0`) | `= 0` *(caller)* | `= 0` *(caller on exit, incl. sponsors)* | **`-out`** |
+
+### 3.4 External vs. Internal Dissolution, Shared Unwind Sequence & Rounding Dust
+
+- **External `dissolveCommittee()` (Permissionless):** Any caller may invoke `dissolveCommittee()` when `status == PAUSED_DEFAULT`, `rounds[r].status == DEFAULT_RESOLUTION`, `block.timestamp > rounds[r].resolutionDeadline`, and `rounds[r].shortfall > 0`. It delegates directly to `_dissolveCommittee(r)`.
+- **Internal `_dissolveCommittee(uint8 r)` (Immediate `< 2` Active Guard):** Invoked internally during partial settlement whenever expelling currently unresolved defaulters would leave `activeMemberCount - activeDefaultedCount < 2`. It **does NOT** require `block.timestamp > resolutionDeadline` and executes immediately. It does **NOT** mark members `isExpelled = true` or emit `MemberExpelled` merely to represent dissolution.
+
+When round `r` unwinds (`_dissolveCommittee(r)` or recipient-defaulter expulsion), the contract executes this **exact 10-step ordered sequence** so forfeiture never depends on cleared flags and no tracked liability can be stranded:
+1. **Capture Unresolved-Default Status & Forfeitable Collateral (Before Clearing Flags):**
+   - For each member `m`, record `wasUnresolvedDefaulter[m] = isDefaulted[m]`.
+   - If `isDefaulted[m] == true`, capture `forfeitable[m] = unallocatedSlashedCollateral[r][m]` and accumulate `forfeitedPool += forfeitable[m]`.
+2. **Credit Cash, Member-Cure, Sponsor-Cure & Resolved-Collateral Refunds:**
+   - For every member `m`: credit `unallocatedCash[r][m]` to `refundableBalance[m]`, `unallocatedMemberCure[r][m]` to `refundableBalance[m]`, and `unallocatedSponsorCure[r][m]` to `refundableBalance[sponsorAddress[r][m]]`.
+   - For each member `m` where `!isExpelled[m] && !wasUnresolvedDefaulter[m]` (covered missed payments and fully cured defaults): credit `unallocatedSlashedCollateral[r][m]` `1:1` to `refundableBalance[m]`.
+3. **Record Historical Defaults (and Expel Only on Recipient-Defaulter Unwind):**
+   - For each member `d` where `wasUnresolvedDefaulter[d] == true`: increment `defaultCount[d] += 1` (exactly once).
+   - If **recipient-defaulter expulsion** (`!isDissolution`): set `isExpelled[d] = true`, `expelledMembersCount += 1`, and `activeMemberCount -= 1`.
+   - If **dissolution** (`isDissolution`): do **NOT** set `isExpelled[d] = true` and do **NOT** modify `expelledMembersCount` / `activeMemberCount`.
+4. **Clear Active Default Flags & Shortfalls:**
+   - For each `d` where `wasUnresolvedDefaulter[d] == true`: set `memberShortfallOwed[r][d] = 0` and `isDefaulted[d] = false`.
    - Set `rounds[r].shortfall = 0` and `activeDefaultedCount = 0` (`activeDefaultedCount == count(!isExpelled && isDefaulted) == 0`).
-   - On dissolution, set `committee.status = DISSOLVED` and `rounds[r].status = DISSOLVED`.
-3. **Determine Final Eligible Recipient Set (`E`, Evaluated Across All 3 Priority Tiers):**
-   - **Strict Exclusion:** Members who were unresolved defaulters at step 1 (`forfeitable[m] > 0` or just-cleared default) and expelled members (`isExpelled[m] == true`) are **NEVER** eligible.
-   - **Priority 1:** Non-expelled, non-defaulting members who have **NOT yet received a payout** (`!hasReceivedPayout`) — including on-time payers, covered-missed-payment members, and fully cured members.
-   - **Priority 2 (Fallback if Priority 1 is empty):** Non-expelled, non-defaulting members who contributed/covered/cured in round `r`.
+5. **Compute Final Eligible Recipient Set (`E`, Evaluated Across All 3 Priority Tiers):**
+   - **Strict Exclusion:** Members with `wasUnresolvedDefaulter[m] == true` or `isExpelled[m] == true` are **NEVER** eligible.
+   - **Priority 1:** Non-expelled, non-defaulting members who have **NOT yet received a payout** (`!hasReceivedPayout[m]`) — including on-time payers, covered-missed-payment members, and fully cured members.
+   - **Priority 2 (Fallback if Priority 1 is empty):** Non-expelled, non-defaulting members who contributed, covered, or cured in round `r` (`hasContributed[r][m] == true`).
    - **Priority 3 (Final fallback if Priority 2 is empty):** All non-expelled, non-defaulting active members.
-4. **Distribute `forfeitedPool` (`E > 0` Equal Distribution vs. `E == 0` Fallback):**
-   - **If `E > 0` (Equal Distribution + Dust):** Across $E$ eligible members (`1 <= E <= 5`, ordered by fixed `payoutOrder` index):
+6. **Apply `E == 0` Fallback (When Applicable):**
+   - If `forfeitedPool > 0` and `E == 0` (all active members were in unresolved default at Step 1), credit each unresolved defaulter's own captured `forfeitable[d]` `1:1` to `refundableBalance[d]` (no cross-subsidy, no double refund).
+7. **Distribute `forfeitedPool` & Integer-Division Dust (`E > 0`):**
+   - Across `E` eligible members (`1 <= E <= 5`, ordered by fixed `payoutOrder` index):
      `baseShare = forfeitedPool / E`, `dust = forfeitedPool % E`.
-     Each eligible member receives `baseShare` in `refundableBalance`; the **earliest eligible member ($i = 0$)** receives `+ dust`. $(E \times \text{baseShare}) + \text{dust} \equiv \text{forfeitedPool}$ (`0` wei left).
-   - **If `E == 0` (Empty Eligible Set Fallback):** When Priorities 1, 2, and 3 all yield `E == 0` (every non-expelled member was in unresolved default), return each unresolved defaulter's own captured `forfeitable[d]` `1:1` to `refundableBalance[d]` (no cross-subsidy, no double refund). *(When `E == 0` after `resolutionDeadline`, any non-expelled member may call `dissolveCommittee()`.)*
-5. **Zero All Source Sub-Ledgers & Verify Conservation:**
+     Credit `baseShare` to each eligible member's `refundableBalance`; credit `+ dust` to the **earliest eligible member (`eligible[0]`)**. $(E \times \text{baseShare}) + \text{dust} \equiv \text{forfeitedPool}$ (`0` wei left).
+8. **Zero All Source Sub-Ledgers & Round Pot:**
    - Zero all `unallocatedCash[r][*] = 0`, `unallocatedMemberCure[r][*] = 0`, `unallocatedSponsorCure[r][*] = 0`, `unallocatedSlashedCollateral[r][*] = 0`, and `roundPot[r] = 0`.
    - Verify $\Delta(\text{totalTrackedLiability}) == 0$ (`0` stranded liability).
+9. **Update Committee & Round Status:**
+   - If **dissolution** (`isDissolution`): set `committee.status = DISSOLVED` and `rounds[r].status = DISSOLVED`.
+   - If **recipient-defaulter expulsion** (`!isDissolution`): set `rounds[r].status = SKIPPED_EXPELLED` (`payoutExecuted` and `hasReceivedPayout[R]` remain `false`), and advance to the next non-expelled slot (`status = ACTIVE`) or `status = COMPLETED` if `remainingPayoutSlots == 0`.
+10. **Emit Exact Events:**
+    - If **dissolution**: emit `CommitteeDissolved(r, forfeitedPool, E)` (and **never** `MemberExpelled`).
+    - If **recipient-defaulter expulsion**: emit `MemberExpelled(r, d, proposalId)` for each expelled defaulter and `PartialSettlementExecuted(r, proposalId, 0, expelledCount)`.
 
 ### 3.5 Numerical Dissolution Example (Example A — 5-Member Circle, $C = 100, K = 150\text{ mUSDC}$)
 
@@ -233,25 +262,36 @@ Setup: `[M1, M2, M3, M4, M5]`, $C = 100$, $K = 150$. Initial deposits: `750` tot
 - Creator selects `1 × C <= K <= (N - 1) × C` (`FULL` when $K == (N-1)C$, else `PARTIAL`).
 - Missed payments covered by collateral or cured via `cureDefault` incur **0% additional penalty** (`1:1`).
 
-### 4.2 Payout Schedule Separation After Expulsion
-1. **`activeMemberCount`:** Count of non-expelled members (`!isExpelled[m]`). Sets Gross Full-Pot (`activeMemberCount × C`).
-2. **`remainingPayoutSlots`:** Count of slots $k \in \{\text{currentRoundIndex}, \dots, N-1\}$ where `!isExpelled[payoutOrder[k]] && !rounds[k].payoutExecuted`.
-3. **`remainingContributionRounds`:** Count of **future** slots $k \in \{\text{currentRoundIndex} + 1, \dots, N-1\}$ where `!isExpelled[payoutOrder[k]]`. Never derived as `activeMemberCount - 1` or `N - 1 - roundIndex`.
+### 4.2 Payout Schedule Separation After Expulsion & Derived Schedule Counters
 
-#### Numerical Schedule Examples (3-, 4-, and 5-Member Committees, $C = 100$)
-- **3-Member (`[M1, M2, M3]`, $C = 100, K = 100$):**
-  - R0: All 3 pay `100` -> M1 gets `300`.
-  - R1: M1 misses (1:1 covered by `100` collateral) -> M2 gets `300`, M1 collateral `0`.
-  - R2: M1 defaults uncovered (`100`); M2, M3 pay `100` (`pot = 200`). M2 & M3 vote `YES` (`2*2 > 2`, M3 consented): M1 expelled (`activeMemberCount: 3 -> 2 >= 2`). `remainingContributionRounds = 0`. M3 gets `200`, `remainingPayoutSlots = 0` -> `COMPLETED`. *(If 2 of 3 defaulted leaving `1 < 2` active, partial settlement dissolves immediately.)*
-- **4-Member (`[M1, M2, M3, M4]`, $C = 100, K = 100$) — Future Recipient Expelled:**
-  - R0: All 4 pay `100` -> M1 gets `400`.
-  - R1: M3 misses (`100` collateral covers R1) -> M2 gets `400`.
-  - R2 (M3's slot): M1, M2, M4 pay `100` (`300`), M3 defaults uncovered (`100`). M3 is ineligible to vote; M1, M2, M4 vote `YES` (`3*2 > 3`): M3 expelled (`activeMemberCount: 4 -> 3`), `300` refunded (`100` each to M1, M2, M4), R2 marked `SKIPPED_EXPELLED`, advances to R3 (M4's slot). `remainingContributionRounds` after R2 is `1` (R3 only).
-  - R3: `3` active members pay `100` -> M4 gets `300` -> `COMPLETED`.
-- **5-Member (`[M1, M2, M3, M4, M5]`, $C = 100, K = 100$) — Early Recipient Expelled:**
-  - R0: All 5 pay `100` -> M1 gets `500`.
-  - R1 (M2's slot): M2..M5 pay `100` (`400`), M1 defaults uncovered. M2 (`YES`) + strict majority of `{M2, M3, M4, M5}` (`>= 3/4`) expel M1 (`activeMemberCount: 5 -> 4`), M2 gets `400`. `remainingPayoutSlots = 3` (R2..R4), `remainingContributionRounds = 3`.
-  - R2, R3, R4 collect `4 × 100 = 400` each and pay M3, M4, M5 `400` each.
+1. **`activeMemberCount` (Stored `uint8`):** Count of non-expelled members (`!isExpelled[m]`). Initialized to `memberCount` (`3..5`), decremented by `1` on each expulsion, and sets the Gross Full-Pot (`activeMemberCount × C`).
+2. **`remainingPayoutSlots` (Derived — Never Stored):** Computed dynamically as the count of slots $k \in \{\text{currentRoundIndex}, \dots, \text{memberCount} - 1\}$ where `!isExpelled[payoutOrder[k]] && !rounds[k].payoutExecuted && rounds[k].status != SKIPPED_EXPELLED`. Because `memberCount <= 5`, this is an $O(N \le 5)$ pure derivation with zero risk of stale stored state.
+   - **Initial Value:** `memberCount` at Round 1 (`roundIndex = 0`) activation (includes the current slot).
+   - **Transition & Completion Detection:** After settling (`SETTLED`) or skipping (`SKIPPED_EXPELLED`) round `r`, scan $k \in \{r+1, \dots, \text{memberCount} - 1\}$; any future slot whose scheduled recipient is expelled (`isExpelled[payoutOrder[k]]`) is marked `SKIPPED_EXPELLED` and skipped. If no non-expelled slot remains (`remainingPayoutSlots == 0`), `committee.status` transitions immediately to `COMPLETED`. A slot is **never** skipped merely because a *different* member was expelled.
+3. **`remainingContributionRounds` (Derived — Never Stored):** Computed dynamically inside `_finalizeRoundPayout(r)` as the count of **strictly future** slots $k \in \{r + 1, \dots, \text{memberCount} - 1\}$ where `!isExpelled[payoutOrder[k]]` (already implemented in [Committee.sol](file:///home/amir-moavia/Documents/basecamp/contracts/contracts/Committee.sol#L502-L507)).
+   - **Initial Value:** `memberCount - 1` during Round 1 (`roundIndex = 0`, excludes the current slot).
+   - **Replenishment Usage:** `futureExposure = remainingContributionRounds * C` caps auto-replenishment (`replenish = min(missingCollateral, futureExposure, grossPot)`), using only eligible non-expelled future contribution rounds. Never derived as `activeMemberCount - 1` or `N - 1 - roundIndex`.
+
+#### Corrected Numerical Schedule Examples (3-, 4-, and 5-Member Committees, $C = 100, K = 100$)
+*(Indexing convention: `R1..RN` correspond to 0-based `roundIndex = 0..N-1`, so `payoutOrder = [M1, M2, ...]` maps `R1 -> M1`, `R2 -> M2`, `R3 -> M3`, `R4 -> M4`, `R5 -> M5`.)*
+
+- **3-Member (`payoutOrder = [M1, M2, M3]`):**
+  - **R1 (`roundIndex = 0`, Recipient `M1`):** `M1, M2, M3` contribute `100` each (`pot = 300`). Default: none (`recipientDefaulted = false`). Current slot **settled**: `M1` receives `300` (`replenish = 0`). Future slots skipped: none. Next eligible recipient: `M2`. `remainingPayoutSlots` after R1: `2`; `remainingContributionRounds` at R1: `2`.
+  - **R2 (`roundIndex = 1`, Recipient `M2`):** `M2, M3` contribute `100` each (`200`). Default: `M1` (**covered** 1:1 by `100` collateral -> `lockedCollateral[M1] = 0`, `defaultCount[M1] = 1`; `recipientDefaulted = false`). Current slot **settled**: `M2` receives `300` (`200` cash + `100` slashed). Future slots skipped: none. Next eligible recipient: `M3`. `remainingPayoutSlots` after R2: `1`; `remainingContributionRounds` at R2: `1`.
+  - **R3 (`roundIndex = 2`, Recipient `M3`):** `M2, M3` contribute `100` each (`pot = 200`). Default: `M1` (**uncovered**, `shortfall = 100`; `recipientDefaulted = false`). Voters: `{M2, M3}` vote `YES` (`2 * 2 > 2`, `M3` consented). Expelled: `{M1}` (`activeMemberCount: 3 -> 2`). Current slot **settled**: `M3` receives `200` (`replenish = 0`). Future slots skipped: none. Next eligible recipient: none. `remainingPayoutSlots` after R3: `0`; `remainingContributionRounds` at R3: `0` -> `COMPLETED`. *(If both `M1` and `M2` had defaulted uncovered in R3 leaving `1 < 2` active, `_dissolveCommittee()` executes immediately without `MemberExpelled`.)*
+
+- **4-Member (`payoutOrder = [M1, M2, M3, M4]`) — Defaulting Recipient Expelled on Own Slot:**
+  - **R1 (`roundIndex = 0`, Recipient `M1`):** `M1..M4` contribute `100` (`pot = 400`). Default: none. Current slot **settled**: `M1` receives `400`. Next eligible recipient: `M2`. `remainingPayoutSlots` after R1: `3`; `remainingContributionRounds` at R1: `3`.
+  - **R2 (`roundIndex = 1`, Recipient `M2`):** `M1, M2, M4` contribute `100` (`300`). Default: `M3` (**covered** 1:1 by `100` collateral -> `lockedCollateral[M3] = 0`, `defaultCount[M3] = 1`; `recipientDefaulted = false`). Current slot **settled**: `M2` receives `400`. Next eligible recipient: `M3`. `remainingPayoutSlots` after R2: `2`; `remainingContributionRounds` at R2: `2`.
+  - **R3 (`roundIndex = 2`, Recipient `M3`):** `M1, M2, M4` contribute `100` (`pot = 300`). Default: `M3` (**uncovered**, `shortfall = 100`; **`recipientDefaulted = true`**). Voters: `{M1, M2, M4}` (`M3` excluded) vote `YES` (`3 * 2 > 3`). Expelled: `{M3}` (`activeMemberCount: 4 -> 3`). Current slot **skipped** (`SKIPPED_EXPELLED`, `hasReceivedPayout[M3] = false`): `300` cash refunded (`100` each to `refundableBalance` of `M1, M2, M4`; `forfeitedPool = 0`). Future slots skipped: none. Next eligible recipient: `M4`. `remainingPayoutSlots` after R3: `1`; `remainingContributionRounds` at R3: `1`.
+  - **R4 (`roundIndex = 3`, Recipient `M4`):** `M1, M2, M4` contribute `100` (`pot = 300`). Default: none. Current slot **settled**: `M4` receives `300`. Future slots skipped: none. Next eligible recipient: none. `remainingPayoutSlots` after R4: `0`; `remainingContributionRounds` at R4: `0` -> `COMPLETED`.
+
+- **5-Member (`payoutOrder = [M1, M2, M3, M4, M5]`) — Prior Recipient Expelled Without Skipping Other Slots:**
+  - **R1 (`roundIndex = 0`, Recipient `M1`):** `M1..M5` contribute `100` (`pot = 500`). Default: none. Current slot **settled**: `M1` receives `500`. Next eligible recipient: `M2`. `remainingPayoutSlots` after R1: `4`; `remainingContributionRounds` at R1: `4`.
+  - **R2 (`roundIndex = 1`, Recipient `M2`):** `M2..M5` contribute `100` (`400`). Default: `M1` (**covered** 1:1 by `100` collateral -> `lockedCollateral[M1] = 0`, `defaultCount[M1] = 1`; `recipientDefaulted = false`). Current slot **settled**: `M2` receives `500`. Next eligible recipient: `M3`. `remainingPayoutSlots` after R2: `3`; `remainingContributionRounds` at R2: `3`.
+  - **R3 (`roundIndex = 2`, Recipient `M3`):** `M2..M5` contribute `100` (`pot = 400`). Default: `M1` (**uncovered**, `shortfall = 100`; `recipientDefaulted = false`). Voters: `{M2, M3, M4, M5}` (`M3` votes `YES` + `M2, M4` vote `YES`, `3 * 2 > 4`). Expelled: `{M1}` (`activeMemberCount: 5 -> 4`). Current slot **settled**: `M3` receives `400` (`replenish = 0`). Future slots skipped: none (`M1` was R1 recipient, not a future slot). Next eligible recipient: `M4`. `remainingPayoutSlots` after R3: `2` (`R4, R5`); `remainingContributionRounds` at R3: `2` (`R4, R5`).
+  - **R4 (`roundIndex = 3`, Recipient `M4`):** `M2..M5` contribute `100` (`pot = 400`). Default: none. Current slot **settled**: `M4` receives `400`. Next eligible recipient: `M5`. `remainingPayoutSlots` after R4: `1`; `remainingContributionRounds` at R4: `1`.
+  - **R5 (`roundIndex = 4`, Recipient `M5`):** `M2..M5` contribute `100` (`pot = 400`). Default: none. Current slot **settled**: `M5` receives `400`. Next eligible recipient: none. `remainingPayoutSlots` after R5: `0`; `remainingContributionRounds` at R5: `0` -> `COMPLETED`.
 
 ### 4.3 Auto-Replenishment Formula
 When settling round `r` for non-expelled, non-defaulting recipient `R = payoutOrder[r]` with `pot = roundPot[r]`:
@@ -305,9 +345,9 @@ If `rounds[r].shortfall == 0`, `_finalizeRoundPayout(r)` executes immediately. O
 | **Non-Defaulting Recipient (`snapshotRecipientIsEligible == true`)** | **Mandatory Recipient Consent:** Partial settlement executes **if and only if** `recipientVotedYes[proposalId] == true && yesVotes[proposalId] * 2 > snapshotEligibleVoterCount[proposalId]`. If strict majority is reached **before** the recipient votes `YES`, the proposal remains **pending in `PAUSED_DEFAULT`** until either the recipient votes `YES` (executing partial settlement immediately), the recipient votes `NO`, all defaults are cured, or `resolutionDeadline` expires. |
 | **Recipient-Only Veto (`support == false`)** | **Recipient-Only Blocking Policy:** Only the non-defaulting scheduled recipient voting `NO` (`support == false`) immediately sets `partialSettlementBlocked[proposalId] = true` and emits `PartialSettlementRejected`. Non-recipient `NO` votes increment `noVotes[proposalId]` for transparency and prevent repeat voting, but do **not** block partial settlement (a general `NO`-majority veto is out of scope for MVP). Once blocked, `votePartialSettlement` reverts with `PartialSettlementIsBlocked()`, while `cureDefault` remains open until `resolutionDeadline`; if fully cured, normal `settleRound()` / `claimPayout()` remains unblocked. |
 | **Defaulter Recipient Still Defaulted (`snapshotRecipientIsEligible == false && isDefaulted[R] == true`)** | Recipient is excluded (`Unauthorized()`). Consent is waived; when `yesVotes * 2 > snapshotEligibleVoterCount`, sets `proposalExecuted[proposalId] = true`, expels all currently defaulted members (including `R`), clears their `memberShortfallOwed[r][d]`, reduces `rounds[r].shortfall` to `0`, increments `defaultCount[d] += 1`, decrements `activeDefaultedCount` to `0`, updates `isExpelled` / `activeMemberCount` / `expelledMembersCount`, refunds cash/cures/resolved collateral, distributes `forfeitedPool` equally, marks round `SKIPPED_EXPELLED`, and advances (or dissolves if `< 2` active remain). |
-| **Defaulter Recipient Fully Cured Before Partial Settlement (`snapshotRecipientIsEligible == false && isDefaulted[R] == false`)** | **Snapshot Preserved, Slot Protected & Explicit Timeout Rule:** `R` is NOT added to `snapshotEligibleVoter` and `snapshotEligibleVoterCount` is NOT changed. However, because `R` is now cured (`!isDefaulted[R]`), `R` **cannot** be expelled or stripped of their payout slot. When `yesVotes * 2 > snapshotEligibleVoterCount` is reached, the committee remains `PAUSED_DEFAULT` and emits `CuredRecipientApprovalPending(r, proposalId, R)`:<br/>• `R` may call `confirmCuredRecipientPartialSettlement()` (requires `msg.sender == R`, `!isDefaulted[R]`, `!proposalExecuted[proposalId]`, majority reached, `!partialSettlementBlocked[proposalId]`, `<= resolutionDeadline`) to set `proposalExecuted[proposalId] = true`, expel **only** remaining `isDefaulted[m] == true` members, clear all `memberShortfallOwed` & `rounds[r].shortfall = 0` & `activeDefaultedCount = 0`, settle Round `r` as a partial-pot payout to `R` (setting `hasReceivedPayout[R] = true`), and advance (or dissolve if `< 2` active remain).<br/>• `R` may call `rejectCuredRecipientPartialSettlement()` to set `partialSettlementBlocked[proposalId] = true` while keeping `cureDefault` open until `resolutionDeadline`.<br/>• **Timeout Before Confirmation:** If `R` neither confirms nor rejects before `resolutionDeadline`, there is **no implicit consent** and **no automatic expulsion** of `R`; partial settlement cannot execute, and once `block.timestamp > resolutionDeadline` with `rounds[r].shortfall > 0`, normal `dissolveCommittee()` becomes available using standard dissolution refund and forfeiture rules. |
+| **Defaulter Recipient Fully Cured Before Partial Settlement (`snapshotRecipientIsEligible == false && isDefaulted[R] == false`)** | **Snapshot Preserved, Slot Protected & Explicit Timeout Rule:** `R` is NOT added to `snapshotEligibleVoter` and `snapshotEligibleVoterCount` is NOT changed. However, because `R` is now cured (`!isDefaulted[R]`), `R` **cannot** be expelled or stripped of their payout slot:<br/>• `R` may call `rejectCuredRecipientPartialSettlement()` **at any time** while `status == PAUSED_DEFAULT`, `rounds[r].status == DEFAULT_RESOLUTION`, `!isDefaulted[R]`, `!proposalExecuted[proposalId]`, `!partialSettlementBlocked[proposalId]`, and `block.timestamp <= resolutionDeadline` (**does NOT require strict majority to be reached first**) to set `partialSettlementBlocked[proposalId] = true` while keeping `cureDefault` open (allowing normal settlement if all shortfalls cure, or permissionless `dissolveCommittee()` after `resolutionDeadline` if shortfalls remain).<br/>• When `yesVotes * 2 > snapshotEligibleVoterCount` is reached, the committee remains `PAUSED_DEFAULT` and emits `CuredRecipientApprovalPending(r, proposalId, R)`. `R` may call `confirmCuredRecipientPartialSettlement()` (requires `msg.sender == R`, `!isDefaulted[R]`, `!proposalExecuted[proposalId]`, majority reached, `!partialSettlementBlocked[proposalId]`, `<= resolutionDeadline`) to set `proposalExecuted[proposalId] = true`, expel **only** remaining `isDefaulted[m] == true` members (or dissolve immediately if `< 2` active remain), clear all `memberShortfallOwed` & `rounds[r].shortfall = 0` & `activeDefaultedCount = 0`, settle Round `r` as a partial-pot payout to `R` (setting `hasReceivedPayout[R] = true`), and advance (or complete if `remainingPayoutSlots == 0`).<br/>• **Timeout Before Confirmation:** If `R` neither confirms nor rejects before `resolutionDeadline`, there is **no implicit consent** and **no automatic expulsion** of `R`; partial settlement cannot execute, and once `block.timestamp > resolutionDeadline` with `rounds[r].shortfall > 0`, permissionless `dissolveCommittee()` becomes available using standard dissolution refund and forfeiture rules. |
 | **Expulsion Shortfall Clearing Invariant** | Whenever partial settlement expels unresolved defaulters (whether honest-recipient or cured-recipient path), every expelled defaulter's `memberShortfallOwed[r][d]` is cleared/archived, `rounds[r].shortfall` is reduced to `0`, `defaultCount[d] += 1` once, and `activeDefaultedCount` decrements to `0` **before** the committee resumes `ACTIVE` or advances rounds. A committee never resumes `ACTIVE` with `rounds[r].shortfall > 0`. |
-| **`< 2` Active Guard** | If expelling currently unresolved defaulters leaves `activeMemberCount - activeDefaultedCount < 2`, partial settlement cannot continue and executes `_dissolveCommittee()` immediately. |
+| **`< 2` Active Guard** | If expelling currently unresolved defaulters leaves `activeMemberCount - activeDefaultedCount < 2`, partial settlement cannot continue and executes `_dissolveCommittee()` immediately (even if `block.timestamp <= resolutionDeadline`), **without** emitting `MemberExpelled` or setting `isExpelled = true`, recording `defaultCount` once, clearing active default flags/shortfalls, and emitting `CommitteeDissolved`. |
 
 ---
 

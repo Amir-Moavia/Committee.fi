@@ -145,6 +145,7 @@ contract Committee is ReentrancyGuard {
     error ExceedsShortfall();
     error SponsorInDefault();
     error DuplicateSponsor();
+    error ResolutionDeadlineNotExpired();
 
     // --- Events ---
     event CollateralDeposited(address indexed member, uint256 amount, uint8 depositedCount);
@@ -170,6 +171,11 @@ contract Committee is ReentrancyGuard {
         uint256 remainingRoundShortfall
     );
     event CommitteeResumed(uint8 indexed roundIndex, uint256 indexed proposalId);
+    event CommitteeDissolved(
+        uint8 indexed roundIndex,
+        uint256 forfeitedPool,
+        uint8 eligibleRecipientCount
+    );
 
     /**
      * @notice Initializes an isolated Committee escrow instance.
@@ -488,6 +494,160 @@ contract Committee is ReentrancyGuard {
 
         if (r.shortfall == 0) {
             emit CommitteeResumed(roundIndex, resolutionProposalId);
+        }
+    }
+
+    /**
+     * @notice Permissionlessly dissolves a paused committee after the resolution deadline expires uncured.
+     * @dev Refunds cash, member/sponsor cures, and non-defaulted collateral, and distributes
+     *      unresolved defaulters' forfeited collateral per the 3-tier eligibility & dust rules.
+     */
+    function dissolveCommittee() external {
+        uint8 roundIndex = currentRoundIndex;
+        Round storage r = rounds[roundIndex];
+
+        if (
+            status != CommitteeStatus.PAUSED_DEFAULT ||
+            r.status != RoundStatus.DEFAULT_RESOLUTION ||
+            r.shortfall == 0
+        ) {
+            revert InvalidState();
+        }
+        if (block.timestamp <= r.resolutionDeadline) {
+            revert ResolutionDeadlineNotExpired();
+        }
+
+        _dissolveCommittee(roundIndex);
+    }
+
+    /**
+     * @dev Immediately dissolves the committee at round `r` without checking `resolutionDeadline`.
+     *      Used by both external `dissolveCommittee()` and immediate `< 2` active dissolution.
+     */
+    function _dissolveCommittee(uint8 r) internal {
+        (uint256 forfeitedPool, uint8 eligibleCount) = _unwindRoundAndDistribute(r, true);
+
+        status = CommitteeStatus.DISSOLVED;
+        rounds[r].status = RoundStatus.DISSOLVED;
+
+        emit CommitteeDissolved(r, forfeitedPool, eligibleCount);
+    }
+
+    /**
+     * @dev Executes the 10-step unwind, refund, default-recording, and forfeiture-distribution
+     *      sequence for round `r` while preserving `totalTrackedLiability`.
+     */
+    function _unwindRoundAndDistribute(
+        uint8 r,
+        bool isDissolution
+    ) internal returns (uint256 forfeitedPool, uint8 eligibleCount) {
+        uint256[5] memory forfeitable;
+        bool[5] memory wasUnresolvedDefaulter;
+
+        // 1-2. Capture unresolved-default status & forfeitable collateral, and credit refunds
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address m = _payoutOrder[i];
+
+            uint256 cash = unallocatedCash[r][m];
+            if (cash > 0) refundableBalance[m] += cash;
+
+            uint256 memberCure = unallocatedMemberCure[r][m];
+            if (memberCure > 0) refundableBalance[m] += memberCure;
+
+            uint256 sponsorCure = unallocatedSponsorCure[r][m];
+            if (sponsorCure > 0) refundableBalance[sponsorAddress[r][m]] += sponsorCure;
+
+            uint256 slashed = unallocatedSlashedCollateral[r][m];
+            if (isDefaulted[m]) {
+                wasUnresolvedDefaulter[i] = true;
+                forfeitable[i] = slashed;
+                forfeitedPool += slashed;
+            } else if (!isExpelled[m] && slashed > 0) {
+                refundableBalance[m] += slashed;
+            }
+        }
+
+        // 3-4. Record historical defaults once, expel only if !isDissolution, and clear active flags
+        for (uint8 i = 0; i < memberCount; ++i) {
+            if (!wasUnresolvedDefaulter[i]) continue;
+            address defaulter = _payoutOrder[i];
+            defaultCount[defaulter] += 1;
+            memberShortfallOwed[r][defaulter] = 0;
+            isDefaulted[defaulter] = false;
+            if (!isDissolution) {
+                isExpelled[defaulter] = true;
+                expelledMembersCount += 1;
+                activeMemberCount -= 1;
+            }
+        }
+        rounds[r].shortfall = 0;
+        activeDefaultedCount = 0;
+
+        // 5-7. Compute 3-tier eligible recipients and distribute forfeitedPool (or E == 0 fallback)
+        address[5] memory eligible;
+        (eligible, eligibleCount) = _selectForfeitedPoolRecipients(r, wasUnresolvedDefaulter);
+
+        if (forfeitedPool > 0) {
+            if (eligibleCount > 0) {
+                uint256 baseShare = forfeitedPool / eligibleCount;
+                uint256 dust = forfeitedPool % eligibleCount;
+                for (uint8 i = 0; i < eligibleCount; ++i) {
+                    uint256 share = baseShare + (i == 0 ? dust : 0);
+                    if (share > 0) {
+                        refundableBalance[eligible[i]] += share;
+                    }
+                }
+            } else {
+                for (uint8 i = 0; i < memberCount; ++i) {
+                    if (wasUnresolvedDefaulter[i] && forfeitable[i] > 0) {
+                        refundableBalance[_payoutOrder[i]] += forfeitable[i];
+                    }
+                }
+            }
+        }
+
+        // 8. Zero roundPot[r] and all round-r unallocated sub-ledgers
+        rounds[r].pot = 0;
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address m = _payoutOrder[i];
+            unallocatedCash[r][m] = 0;
+            unallocatedMemberCure[r][m] = 0;
+            unallocatedSponsorCure[r][m] = 0;
+            unallocatedSlashedCollateral[r][m] = 0;
+        }
+    }
+
+    /**
+     * @dev Evaluates the 3-tier eligibility priority order for `forfeitedPool` distribution.
+     */
+    function _selectForfeitedPoolRecipients(
+        uint8 r,
+        bool[5] memory wasUnresolvedDefaulter
+    ) internal view returns (address[5] memory eligible, uint8 count) {
+        // Tier 1: non-expelled, non-defaulting members who have not yet received a payout
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address m = _payoutOrder[i];
+            if (!isExpelled[m] && !wasUnresolvedDefaulter[i] && !hasReceivedPayout[m]) {
+                eligible[count++] = m;
+            }
+        }
+        if (count > 0) return (eligible, count);
+
+        // Tier 2: non-expelled, non-defaulting members who contributed/covered/cured in round r
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address m = _payoutOrder[i];
+            if (!isExpelled[m] && !wasUnresolvedDefaulter[i] && hasContributed[r][m]) {
+                eligible[count++] = m;
+            }
+        }
+        if (count > 0) return (eligible, count);
+
+        // Tier 3: all non-expelled, non-defaulting active members
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address m = _payoutOrder[i];
+            if (!isExpelled[m] && !wasUnresolvedDefaulter[i]) {
+                eligible[count++] = m;
+            }
         }
     }
 
