@@ -122,6 +122,45 @@ it does not reuse an earlier deployment. The script prints both contract address
 `contracts/deployments/fuji.json`. If you deploy again, update the frontend's
 `VITE_MOCK_USDC_ADDRESS` and `VITE_COMMITTEE_ADDRESS` settings to the newly printed addresses.
 
+### Deploying a Committee Only (Reuse Existing MockUSDC)
+
+To deploy another Committee while keeping the existing MockUSDC and the current
+`contracts/deployments/fuji.json` unchanged, use the separate Committee-only script:
+
+```bash
+npm --prefix contracts run deploy:committee:fuji
+```
+
+Set these variables in `contracts/.env` before running it:
+
+- `DEPLOYER_PRIVATE_KEY` — Fuji testnet deployer key; never print or commit it.
+- `FUJI_COMMITTEE_MEMBERS` — 3–5 distinct member addresses, comma-separated.
+- `FUJI_PAYOUT_ORDER` — comma-separated exact permutation of those members.
+- `FUJI_COMMITTEE_CREATOR` — one of the committee members.
+- `FUJI_CONTRIBUTION_USDC` and `FUJI_COLLATERAL_USDC` — positive mUSDC amounts with up to 6
+  decimal places; collateral must be from one contribution through `(member count - 1)` contributions.
+- `FUJI_FUNDING_DURATION_SECONDS`, `FUJI_ROUND_DURATION_SECONDS`, and
+  `FUJI_RESOLUTION_DURATION_SECONDS` — each between 60 seconds and 365 days.
+- `FUJI_RPC_URL` — optional; defaults to the public Avalanche Fuji RPC endpoint.
+
+The script uses the existing MockUSDC deployment at
+`0xAD17641da8907976e518c9FcA482373716dDe334`. Before deployment it checks chain ID `43113`,
+token bytecode, token symbol and decimals, and the Committee constructor constraints. It prints
+the constructor inputs and requires the exact interactive confirmation `DEPLOY COMMITTEE TO FUJI`
+before broadcasting. Review all displayed inputs; closing the prompt or entering anything else
+cancels deployment.
+
+After one confirmation, the script reads back the deployed Committee configuration and initial
+`FUNDING` status. It writes the result to a separate
+`contracts/deployments/fuji-committee-<address>.json` record; it does not deploy MockUSDC or modify
+the existing Committee or `contracts/deployments/fuji.json`.
+
+To use the new Committee in the frontend, set `VITE_COMMITTEE_ADDRESS` to the new deployed address
+and keep `VITE_MOCK_USDC_ADDRESS` set to the existing token address, then rebuild/redeploy the
+frontend. For local testing, the dashboard's Contract configuration form can load verified
+addresses directly. Browser-saved addresses take precedence over build-time environment values, so
+use **Reset to environment** after updating them if the dashboard still shows an older deployment.
+
 ### Workspace Formatting & Linting
 
 ```bash
