@@ -133,12 +133,21 @@ contract Committee is ReentrancyGuard {
     error CollateralAlreadyDeposited();
     error NothingToWithdraw();
     error InvalidRoundIndex();
+    error AlreadyContributed();
+    error DeadlineExpired();
+    error IncorrectContributionAmount();
+    error InsufficientAllowance();
+    error ContributionsIncomplete();
+    error RoundAlreadySettled();
 
     // --- Events ---
     event CollateralDeposited(address indexed member, uint256 amount, uint8 depositedCount);
     event CommitteeActivated(uint8 indexed roundIndex, uint256 roundDeadline);
     event CommitteeCancelled(address indexed cancelledBy, uint256 timestamp);
     event ExitBalanceWithdrawn(address indexed recipient, uint256 amount);
+    event ContributionMade(address indexed member, uint8 indexed roundIndex, uint256 amount);
+    event RoundSettled(uint8 indexed roundIndex, address indexed recipient, uint256 grossPot, uint256 replenishedCollateral, uint256 claimablePayout);
+    event PayoutClaimed(address indexed recipient, uint256 amount);
 
     /**
      * @notice Initializes an isolated Committee escrow instance.
@@ -264,6 +273,142 @@ contract Committee is ReentrancyGuard {
 
         status = CommitteeStatus.CANCELLED;
         emit CommitteeCancelled(msg.sender, block.timestamp);
+    }
+
+    /**
+     * @notice Contributes the exact fixed amount to the active round.
+     * @dev Contributions remain tracked until normal round settlement reallocates the round pot.
+     */
+    function contribute() external nonReentrant {
+        uint8 roundIndex = currentRoundIndex;
+        Round storage r = rounds[roundIndex];
+
+        if (status != CommitteeStatus.ACTIVE) revert InvalidState();
+        if (r.status != RoundStatus.ACTIVE) revert InvalidState();
+        if (!isMember[msg.sender] || isExpelled[msg.sender]) revert Unauthorized();
+        if (block.timestamp > r.deadline) revert DeadlineExpired();
+        if (hasContributed[roundIndex][msg.sender]) revert AlreadyContributed();
+        if (token.allowance(msg.sender, address(this)) < contributionAmount) {
+            revert InsufficientAllowance();
+        }
+
+        hasContributed[roundIndex][msg.sender] = true;
+        r.pot += contributionAmount;
+        r.paidCount += 1;
+        unallocatedCash[roundIndex][msg.sender] += contributionAmount;
+        totalTrackedLiability += contributionAmount;
+
+        token.safeTransferFrom(msg.sender, address(this), contributionAmount);
+        emit ContributionMade(msg.sender, roundIndex, contributionAmount);
+    }
+
+    /**
+     * @notice Settles a normal fully-paid round without transferring recipient tokens.
+     * @dev Missed-payment/default handling is intentionally out of scope for this phase.
+     */
+    function settleRound() external nonReentrant {
+        if (status != CommitteeStatus.ACTIVE) revert InvalidState();
+
+        uint8 roundIndex = currentRoundIndex;
+        Round storage r = rounds[roundIndex];
+        if (r.status != RoundStatus.ACTIVE) revert RoundAlreadySettled();
+        if (r.payoutExecuted) revert RoundAlreadySettled();
+        if (r.paidCount != activeMemberCount) revert ContributionsIncomplete();
+        if (r.shortfall != 0) revert InvalidState();
+
+        _finalizeRoundPayout(roundIndex);
+    }
+
+    /**
+     * @notice Allocates a settled round pot and advances the round schedule.
+     * @dev This reallocates tracked liability; it never changes aggregate totalTrackedLiability.
+     */
+    function _finalizeRoundPayout(uint8 roundIndex) internal {
+        Round storage r = rounds[roundIndex];
+        address recipient = r.recipient;
+
+        uint256 grossPot = r.pot;
+        uint256 remainingContributionRounds;
+        for (uint8 i = uint8(roundIndex + 1); i < memberCount; ++i) {
+            if (!isExpelled[_payoutOrder[i]]) {
+                remainingContributionRounds += 1;
+            }
+        }
+
+        uint256 futureExposure = remainingContributionRounds * contributionAmount;
+        uint256 missingCollateral =
+            collateralAmount > lockedCollateral[recipient]
+                ? collateralAmount - lockedCollateral[recipient]
+                : 0;
+        uint256 replenish = missingCollateral;
+        if (futureExposure < replenish) replenish = futureExposure;
+        if (grossPot < replenish) replenish = grossPot;
+
+        uint256 netClaimable = grossPot - replenish;
+
+        r.pot = 0;
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address member = _payoutOrder[i];
+            unallocatedCash[roundIndex][member] = 0;
+        }
+
+        if (replenish > 0) {
+            lockedCollateral[recipient] += replenish;
+        }
+        if (netClaimable > 0) {
+            claimablePayout[recipient] += netClaimable;
+        }
+
+        r.status = RoundStatus.SETTLED;
+        r.payoutExecuted = true;
+        r.settledMemberCount = activeMemberCount;
+        r.paidCount = activeMemberCount;
+        r.shortfall = 0;
+        hasReceivedPayout[recipient] = true;
+
+        emit RoundSettled(roundIndex, recipient, grossPot, replenish, netClaimable);
+
+        if (roundIndex + 1 >= memberCount) {
+            status = CommitteeStatus.COMPLETED;
+            currentRoundIndex = roundIndex;
+        } else {
+            currentRoundIndex = uint8(roundIndex + 1);
+            Round storage nextRound = rounds[currentRoundIndex];
+            nextRound.status = RoundStatus.ACTIVE;
+            nextRound.startedAt = block.timestamp;
+            nextRound.deadline = block.timestamp + roundDuration;
+        }
+    }
+
+    /**
+     * @notice Claims credited payout liability for the caller.
+     * @dev Auto-finalizes a ready round, but settlement itself never performs a transfer.
+     */
+    function claimPayout() external nonReentrant {
+        uint8 roundIndex = currentRoundIndex;
+        bool justSettled;
+
+        if (
+            status == CommitteeStatus.ACTIVE &&
+            rounds[roundIndex].status == RoundStatus.ACTIVE &&
+            !rounds[roundIndex].payoutExecuted &&
+            rounds[roundIndex].paidCount == activeMemberCount &&
+            rounds[roundIndex].shortfall == 0
+        ) {
+            _finalizeRoundPayout(roundIndex);
+            justSettled = true;
+        }
+
+        uint256 amount = claimablePayout[msg.sender];
+        if (amount == 0) {
+            if (!justSettled) revert NothingToWithdraw();
+            return;
+        }
+
+        claimablePayout[msg.sender] = 0;
+        totalTrackedLiability -= amount;
+        token.safeTransfer(msg.sender, amount);
+        emit PayoutClaimed(msg.sender, amount);
     }
 
     /**
