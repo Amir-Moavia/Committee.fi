@@ -1,0 +1,7 @@
+{
+  "network": "avalanche-fuji",
+  "chainId": 43113,
+  "deployerAddress": "0xAe66CDADe360B9AC6dE8718e6A05aB53f09192A3",
+  "mockUsdcAddress": "0xAD17641da8907976e518c9FcA482373716dDe334",
+  "committeeAddress": "0x9c94329D68a2c679a08457b0092BECc4441200b5"
+}

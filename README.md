@@ -86,6 +86,42 @@ npm run contracts:typecheck
 npm run contracts:lint
 ```
 
+### Frontend
+
+```bash
+# Start the React + Vite app at http://localhost:5173
+npm --prefix frontend run dev
+
+# Validate the frontend
+npm --prefix frontend run build
+npm --prefix frontend run typecheck
+npm --prefix frontend test
+```
+
+The frontend targets Avalanche Fuji (`43113`). Its `.env.example` is configured with the current
+verified deployment addresses, which are also recorded in `contracts/deployments/fuji.json`. There
+is no CommitteeFactory.
+
+### Deploying Contracts to Fuji
+
+The Fuji deployment script deploys a new `MockUSDC` and one `Committee` directly; there is no
+CommitteeFactory. It requires a Fuji-only deployer wallet, Fuji test AVAX for gas, and the Committee
+configuration values listed in `contracts/.env.example`. The Committee must have 3–5 distinct
+members, the creator must be one of them, and payout order must be a permutation of those members.
+Contribution and collateral amounts are expressed in mUSDC, with up to 6 decimal places. Each
+duration must be between 60 seconds and 365 days.
+
+After filling those values in `contracts/.env`, review them carefully, then run:
+
+```bash
+npm --prefix contracts run deploy:fuji
+```
+
+This command submits deployment transactions to Fuji. Each run creates a new token and Committee;
+it does not reuse an earlier deployment. The script prints both contract addresses and updates
+`contracts/deployments/fuji.json`. If you deploy again, update the frontend's
+`VITE_MOCK_USDC_ADDRESS` and `VITE_COMMITTEE_ADDRESS` settings to the newly printed addresses.
+
 ### Workspace Formatting & Linting
 
 ```bash
