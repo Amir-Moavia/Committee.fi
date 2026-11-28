@@ -16,10 +16,10 @@ import {
   ShieldCheck,
   WalletCards,
 } from "lucide-react";
-import { Contract, isAddress, type JsonRpcSigner } from "ethers";
+import { Contract, getAddress, isAddress, type JsonRpcSigner } from "ethers";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useEffect, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { useDeployment, useTransactions, useWallet } from "../app/providers";
 import { COMMITTEE_ABI, MOCK_USDC_ABI } from "../config/abis";
 import { FUJI_CHAIN_ID, FUJI_EXPLORER_URL } from "../config/network";
@@ -33,9 +33,12 @@ import {
   ROUND_STATUS,
   shortAddress,
 } from "../lib/formatters";
+import { explainError } from "../lib/errors";
 import { TransactionActivity } from "../components/TransactionActivity";
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+const FUNDING_STATUS = 0n;
+const CANCELLED_STATUS = 5n;
 
 function MetricCard({
   icon: Icon,
@@ -217,7 +220,6 @@ function ActionButton({
 }
 
 export function DashboardPage() {
-  const { address: routeAddress } = useParams();
   const deployment = useDeployment();
   const wallet = useWallet();
   const transactions = useTransactions();
@@ -232,13 +234,7 @@ export function DashboardPage() {
     return () => window.clearInterval(interval);
   }, []);
 
-  const addresses = useMemo(() => {
-    const committeeAddress =
-      routeAddress && isAddress(routeAddress)
-        ? routeAddress
-        : deployment.addresses.committeeAddress;
-    return { ...deployment.addresses, committeeAddress };
-  }, [routeAddress, deployment.addresses]);
+  const addresses = deployment.addresses;
   const dataQuery = useCommitteeData(addresses, wallet.account);
   const data = dataQuery.data;
   const currentRound = data?.rounds[data.summary.currentRoundIndex];
@@ -304,6 +300,129 @@ export function DashboardPage() {
       const committee = new Contract(addresses.committeeAddress, COMMITTEE_ABI, signer);
       return committee.getFunction(name)();
     });
+  }
+
+  async function assertCancellationPreflight(
+    signer: JsonRpcSigner,
+    expectedAccount: string,
+  ): Promise<void> {
+    const signerAddress = getAddress(await signer.getAddress());
+    if (signerAddress !== getAddress(expectedAccount)) {
+      throw new Error("The connected wallet changed. Reconnect the intended committee member.");
+    }
+
+    const provider = signer.provider;
+    if (!provider) throw new Error("The connected wallet provider is unavailable.");
+    const network = await provider.getNetwork();
+    if (network.chainId !== BigInt(FUJI_CHAIN_ID)) {
+      throw new Error("Switch the connected wallet to Avalanche Fuji (43113).");
+    }
+
+    const code = await provider.getCode(addresses.committeeAddress);
+    if (code === "0x") {
+      throw new Error("No Committee contract code exists at the configured address on Fuji.");
+    }
+
+    const committee = new Contract(addresses.committeeAddress, COMMITTEE_ABI, signer);
+    const status = BigInt(await committee.getFunction("status")());
+    if (status !== FUNDING_STATUS) {
+      throw new Error(`Cancellation requires FUNDING status; current status is ${status}.`);
+    }
+
+    const fundingDeadline = BigInt(await committee.getFunction("fundingDeadline")());
+    const latestBlock = await provider.getBlock("latest");
+    if (!latestBlock) throw new Error("Fuji did not return the latest block.");
+    if (BigInt(latestBlock.timestamp) <= fundingDeadline) {
+      throw new Error("The funding deadline has not passed yet.");
+    }
+
+    const isMember = await committee.getFunction("isMember")(signerAddress);
+    if (isMember !== true) {
+      throw new Error("The connected wallet is not a member of this Committee.");
+    }
+
+    await committee.getFunction("cancelCommittee").staticCall();
+  }
+
+  async function cancelCommittee(): Promise<void> {
+    const account = wallet.account;
+    const provider = wallet.provider;
+    if (!account || !provider) {
+      transactions.notify("error", "Cancellation preflight failed", "Connect a wallet first.");
+      return;
+    }
+    if (wallet.chainId !== FUJI_CHAIN_ID) {
+      transactions.notify(
+        "error",
+        "Cancellation preflight failed",
+        "Switch the connected wallet to Avalanche Fuji (43113).",
+      );
+      return;
+    }
+
+    try {
+      const signer = await provider.getSigner(account);
+      await assertCancellationPreflight(signer, account);
+    } catch (error) {
+      transactions.notify("error", "Cancellation preflight failed", explainError(error));
+      return;
+    }
+
+    const approved = window.confirm(
+      `Cancel this Committee on Avalanche Fuji?\n\nCommittee: ${addresses.committeeAddress}\nConnected wallet: ${account}\n\nCancellation does not transfer or refund funds. Members must withdraw eligible balances separately.`,
+    );
+    if (!approved) return;
+
+    await transactions.execute(
+      "Cancel Committee",
+      async (signer) => {
+        await assertCancellationPreflight(signer, account);
+        const committee = new Contract(addresses.committeeAddress, COMMITTEE_ABI, signer);
+        return committee.getFunction("cancelCommittee")();
+      },
+      async () => {
+        try {
+          const currentProvider = wallet.provider;
+          if (!currentProvider) throw new Error("The wallet provider is unavailable.");
+          const network = await currentProvider.getNetwork();
+          if (network.chainId !== BigInt(FUJI_CHAIN_ID)) {
+            throw new Error("The wallet is no longer connected to Avalanche Fuji (43113).");
+          }
+          const committee = new Contract(
+            addresses.committeeAddress,
+            COMMITTEE_ABI,
+            currentProvider,
+          );
+          const status = BigInt(await committee.getFunction("status")());
+          if (status !== CANCELLED_STATUS) {
+            throw new Error(`Expected CANCELLED status (5), but the contract reports ${status}.`);
+          }
+        } catch (error) {
+          transactions.notify(
+            "error",
+            "Post-transaction verification failed",
+            `The transaction was confirmed, but cancellation status could not be verified: ${explainError(error)}`,
+          );
+          return;
+        }
+
+        try {
+          await refresh();
+        } catch (error) {
+          transactions.notify(
+            "error",
+            "Committee cancelled; dashboard refresh failed",
+            explainError(error),
+          );
+          return;
+        }
+        transactions.notify(
+          "success",
+          "Committee cancellation verified",
+          "The Fuji Committee status is CANCELLED.",
+        );
+      },
+    );
   }
 
   async function faucet() {
@@ -549,6 +668,24 @@ export function DashboardPage() {
                   <p className="empty-copy">
                     Collateral deposited. The round activates after all members fund their slots.
                   </p>
+                )}
+              {wallet.account &&
+                data.walletIsMember &&
+                data.summary.status === Number(FUNDING_STATUS) &&
+                now > data.summary.fundingDeadline && (
+                  <div className="action-stack">
+                    <p className="action-description">
+                      The funding deadline has passed. A committee member may cancel this Committee;
+                      members must withdraw eligible balances separately.
+                    </p>
+                    <ActionButton
+                      label="Cancel committee"
+                      icon={CircleAlert}
+                      disabled={!canTransact}
+                      variant="secondary"
+                      onClick={() => void cancelCommittee()}
+                    />
+                  </div>
                 )}
               {wallet.account &&
                 data.summary.status === 1 &&

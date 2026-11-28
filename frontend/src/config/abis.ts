@@ -1,6 +1,8 @@
 import type { InterfaceAbi } from "ethers";
 
 export const COMMITTEE_ABI = [
+  "function status() view returns (uint8)",
+  "function fundingDeadline() view returns (uint256)",
   "function token() view returns (address)",
   "function getCommitteeSummary() view returns (uint8 committeeStatus,uint256 contribution,uint256 collateral,uint8 totalMembers,uint8 currentActiveMembers,uint8 roundIdx,uint256 fundingStart,uint256 fundingEnd,uint256 roundDur,uint256 resolutionDur,uint256 proposalId,address[] payoutOrder_)",
   "function getAllMembersState() view returns (address[] members,uint256[] lockedCollaterals,uint256[] claimablePayouts,uint256[] refundableBalances,uint256[] defaultCounts,bool[] defaultedFlags,bool[] expelledFlags,bool[] receivedPayoutFlags,bool[] depositedFlags)",
@@ -16,6 +18,7 @@ export const COMMITTEE_ABI = [
   "function depositCollateral()",
   "function contribute()",
   "function settleRound()",
+  "function cancelCommittee()",
   "function claimPayout()",
   "function withdrawExitBalances()",
 ] satisfies InterfaceAbi;

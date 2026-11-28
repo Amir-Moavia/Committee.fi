@@ -78,7 +78,7 @@ export function App() {
       <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/dashboard" element={<DashboardPage />} />
-        <Route path="/committees/:address" element={<DashboardPage />} />
+        <Route path="/committees/:address" element={<Navigate to="/dashboard" replace />} />
         <Route path="/committees" element={<Navigate to="/dashboard" replace />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
