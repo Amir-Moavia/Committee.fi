@@ -147,11 +147,10 @@ describe("Committee (Phase 1.6 Checkpoint 2: Partial-Settlement Voting)", functi
     await expectNoPartialExecution(fixture);
   });
 
-  it("requires strict majority and recipient YES while leaving execution unavailable", async function () {
+  it("requires strict majority and recipient YES before executing partial settlement", async function () {
     const fixture = await deployCommittee();
     await setupPaused(fixture, [3]);
     const proposalId = await fixture.committee.resolutionProposalId();
-    const potBefore = (await fixture.committee.rounds(1)).pot;
     const liabilityBefore = await fixture.committee.totalTrackedLiability();
     const balanceBefore = await fixture.mockUsdc.balanceOf(fixture.committeeAddress);
 
@@ -165,15 +164,19 @@ describe("Committee (Phase 1.6 Checkpoint 2: Partial-Settlement Voting)", functi
     expect(proposal.proposalExecuted).to.equal(false);
     await expectNoPartialExecution(fixture);
 
-    await fixture.committee.connect(fixture.members[1]).votePartialSettlement(true);
+    await expect(fixture.committee.connect(fixture.members[1]).votePartialSettlement(true))
+      .to.emit(fixture.committee, "MemberExpelled")
+      .withArgs(1, fixture.members[3].address, proposalId)
+      .and.to.emit(fixture.committee, "PartialSettlementExecuted")
+      .withArgs(1, proposalId, fixture.members[1].address, 1);
+
     proposal = await fixture.committee.proposals(proposalId);
     expect(proposal.yesVotes).to.equal(3);
     expect(proposal.recipientVotedYes).to.equal(true);
-    expect(proposal.proposalExecuted).to.equal(false);
-    expect((await fixture.committee.rounds(1)).pot).to.equal(potBefore);
+    expect(proposal.proposalExecuted).to.equal(true);
+    expect((await fixture.committee.rounds(1)).pot).to.equal(0n);
     expect(await fixture.committee.totalTrackedLiability()).to.equal(liabilityBefore);
     expect(await fixture.mockUsdc.balanceOf(fixture.committeeAddress)).to.equal(balanceBefore);
-    await expectNoPartialExecution(fixture);
   });
 
   it("does not let a non-recipient NO vote veto an otherwise approved proposal", async function () {
@@ -187,12 +190,16 @@ describe("Committee (Phase 1.6 Checkpoint 2: Partial-Settlement Voting)", functi
     expect(proposal.partialSettlementBlocked).to.equal(false);
 
     await fixture.committee.connect(fixture.members[2]).votePartialSettlement(true);
-    await fixture.committee.connect(fixture.members[1]).votePartialSettlement(true);
+    await expect(fixture.committee.connect(fixture.members[1]).votePartialSettlement(true))
+      .to.emit(fixture.committee, "PartialSettlementExecuted")
+      .withArgs(1, proposalId, fixture.members[1].address, 1);
+
     proposal = await fixture.committee.proposals(proposalId);
     expect(proposal.yesVotes).to.equal(2);
     expect(proposal.recipientVotedYes).to.equal(true);
     expect(proposal.partialSettlementBlocked).to.equal(false);
-    await expectNoPartialExecution(fixture);
+    expect(proposal.proposalExecuted).to.equal(true);
+    expect((await fixture.committee.rounds(1)).status).to.equal(3); // SETTLED
   });
 
   it("lets only the non-defaulting recipient veto and keeps normal cure settlement available", async function () {

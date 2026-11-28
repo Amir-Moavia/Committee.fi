@@ -192,6 +192,17 @@ contract Committee is ReentrancyGuard {
         uint256 indexed proposalId,
         address indexed recipient
     );
+    event MemberExpelled(
+        uint8 indexed roundIndex,
+        address indexed member,
+        uint256 indexed proposalId
+    );
+    event PartialSettlementExecuted(
+        uint8 indexed roundIndex,
+        uint256 indexed proposalId,
+        address indexed recipient,
+        uint8 expelledCount
+    );
 
     /**
      * @notice Initializes an isolated Committee escrow instance.
@@ -530,8 +541,8 @@ contract Committee is ReentrancyGuard {
 
     /**
      * @notice Records an immutable vote on the active default-resolution proposal.
-     * @dev Reaching approval does not execute partial settlement; that requires the later
-     *      expulsion and payout integration.
+     * @dev A strict majority and the non-defaulting recipient's YES vote execute the standard
+     *      partial-settlement path. Defaulting and cured-recipient paths remain separate.
      */
     function votePartialSettlement(bool support) external {
         (uint8 roundIndex, uint256 proposalId) = _requirePendingResolutionProposal();
@@ -565,11 +576,91 @@ contract Committee is ReentrancyGuard {
         ) {
             emit CuredRecipientApprovalPending(roundIndex, proposalId, proposal.recipient);
         }
+
+        if (
+            proposal.recipientIsEligible &&
+            proposal.recipientVotedYes &&
+            _hasStrictMajority(proposal)
+        ) {
+            _executeEligibleRecipientPartialSettlement(roundIndex, proposalId);
+        }
+    }
+
+    /**
+     * @dev Executes partial settlement for a non-defaulting scheduled recipient once strict
+     *      majority and recipient YES consent are both recorded in the immutable snapshot.
+     *      Routes to immediate dissolution without `MemberExpelled` if `< 2` active members remain.
+     */
+    function _executeEligibleRecipientPartialSettlement(
+        uint8 roundIndex,
+        uint256 proposalId
+    ) internal {
+        ResolutionProposal storage proposal = proposals[proposalId];
+        Round storage round = rounds[roundIndex];
+
+        if (status != CommitteeStatus.PAUSED_DEFAULT) revert InvalidState();
+        if (round.status != RoundStatus.DEFAULT_RESOLUTION) revert InvalidState();
+        if (proposal.roundIndex != roundIndex) revert InvalidState();
+        if (proposal.proposalExecuted) revert ProposalAlreadyExecuted();
+        if (proposal.partialSettlementBlocked) revert PartialSettlementIsBlocked();
+        if (block.timestamp > round.resolutionDeadline) revert DeadlineExpired();
+        if (!proposal.recipientIsEligible || !proposal.recipientVotedYes) revert InvalidState();
+        if (!_hasStrictMajority(proposal)) revert StrictMajorityNotReached();
+        if (proposalId != resolutionProposalId || proposal.recipient != round.recipient) {
+            revert InvalidState();
+        }
+
+        address recipient = proposal.recipient;
+        if (isDefaulted[recipient] || isExpelled[recipient]) revert InvalidState();
+        if (activeDefaultedCount > activeMemberCount) revert InvalidState();
+
+        uint8 unresolvedDefaultCount;
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address member = _payoutOrder[i];
+            if (!isDefaulted[member]) continue;
+            if (memberShortfallOwed[roundIndex][member] == 0) revert InvalidState();
+            unresolvedDefaultCount += 1;
+        }
+        if (unresolvedDefaultCount != activeDefaultedCount) revert InvalidState();
+
+        proposal.proposalExecuted = true;
+
+        if (activeMemberCount - activeDefaultedCount < 2) {
+            _dissolveCommittee(roundIndex);
+            return;
+        }
+
+        uint8 expelledCount;
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address member = _payoutOrder[i];
+            if (!isDefaulted[member]) continue;
+
+            isExpelled[member] = true;
+            expelledMembersCount += 1;
+            activeMemberCount -= 1;
+            isDefaulted[member] = false;
+            activeDefaultedCount -= 1;
+            defaultCount[member] += 1;
+            memberShortfallOwed[roundIndex][member] = 0;
+            expelledCount += 1;
+
+            emit MemberExpelled(roundIndex, member, proposalId);
+        }
+
+        if (activeDefaultedCount != 0 || expelledCount != unresolvedDefaultCount) {
+            revert InvalidState();
+        }
+
+        round.shortfall = 0;
+        status = CommitteeStatus.ACTIVE;
+
+        _finalizeRoundPayout(roundIndex);
+        emit PartialSettlementExecuted(roundIndex, proposalId, recipient, expelledCount);
     }
 
     /**
      * @notice Confirms a majority-approved partial settlement as a cured scheduled recipient.
-     * @dev Execution is intentionally unavailable until the safe expulsion/payout helper exists.
+     * @dev Cured-recipient execution remains unavailable until its explicit-consent path is added.
      */
     function confirmCuredRecipientPartialSettlement() external view {
         (, uint256 proposalId) = _requirePendingResolutionProposal();
