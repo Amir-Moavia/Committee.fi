@@ -785,15 +785,10 @@ contract Committee is ReentrancyGuard {
     function _finalizeRoundPayout(uint8 roundIndex) internal {
         Round storage r = rounds[roundIndex];
         address recipient = r.recipient;
+        if (isExpelled[recipient]) revert InvalidState();
 
         uint256 grossPot = r.pot;
-        uint256 remainingContributionRounds;
-        for (uint8 i = uint8(roundIndex + 1); i < memberCount; ++i) {
-            if (!isExpelled[_payoutOrder[i]]) {
-                remainingContributionRounds += 1;
-            }
-        }
-
+        uint256 remainingContributionRounds = _remainingContributionRounds(roundIndex);
         uint256 futureExposure = remainingContributionRounds * contributionAmount;
         uint256 missingCollateral =
             collateralAmount > lockedCollateral[recipient]
@@ -830,16 +825,115 @@ contract Committee is ReentrancyGuard {
 
         emit RoundSettled(roundIndex, recipient, grossPot, replenish, netClaimable);
 
-        if (roundIndex + 1 >= memberCount) {
-            status = CommitteeStatus.COMPLETED;
-            currentRoundIndex = roundIndex;
+        _advanceRoundSchedule(roundIndex);
+    }
+
+    /**
+     * @dev Returns the derived number of unexecuted, non-expelled payout slots from `startIndex`.
+     *      This counter is never stored or decremented; callers normally include the current slot.
+     */
+    function _remainingPayoutSlots(uint8 startIndex) internal view returns (uint8 count) {
+        for (uint8 i = startIndex; i < memberCount; ++i) {
+            Round storage scheduledRound = rounds[i];
+            if (
+                !isExpelled[scheduledRound.recipient] &&
+                !scheduledRound.payoutExecuted &&
+                scheduledRound.status != RoundStatus.SKIPPED_EXPELLED
+            ) {
+                count += 1;
+            }
+        }
+    }
+
+    /**
+     * @dev Returns the derived count of strictly future, non-expelled contribution rounds.
+     *      This is intentionally separate from `activeMemberCount`.
+     */
+    function _remainingContributionRounds(uint8 roundIndex) internal view returns (uint8 count) {
+        for (uint8 i = uint8(roundIndex + 1); i < memberCount; ++i) {
+            if (!isExpelled[_payoutOrder[i]]) {
+                count += 1;
+            }
+        }
+    }
+
+    /**
+     * @dev Advances after a settled slot or an already-unwound expelled-recipient slot.
+     *      A skipped current slot must have no remaining pot or shortfall; this helper does not
+     *      perform financial allocation or alter member counts.
+     */
+    function _advanceRoundSchedule(uint8 roundIndex) internal {
+        if (roundIndex != currentRoundIndex) revert InvalidState();
+
+        Round storage processedRound = rounds[roundIndex];
+        if (processedRound.status == RoundStatus.SETTLED) {
+            if (isExpelled[processedRound.recipient]) revert InvalidState();
+        } else if (
+            processedRound.status == RoundStatus.DEFAULT_RESOLUTION &&
+            isExpelled[processedRound.recipient] &&
+            !processedRound.payoutExecuted &&
+            processedRound.pot == 0 &&
+            processedRound.shortfall == 0 &&
+            _roundSourcesCleared(roundIndex)
+        ) {
+            processedRound.status = RoundStatus.SKIPPED_EXPELLED;
         } else {
-            currentRoundIndex = uint8(roundIndex + 1);
-            Round storage nextRound = rounds[currentRoundIndex];
+            revert InvalidState();
+        }
+
+        (bool found, uint8 nextRoundIndex) = _findNextEligibleScheduledRound(roundIndex);
+        if (found) {
+            Round storage nextRound = rounds[nextRoundIndex];
+            currentRoundIndex = nextRoundIndex;
+            status = CommitteeStatus.ACTIVE;
             nextRound.status = RoundStatus.ACTIVE;
             nextRound.startedAt = block.timestamp;
             nextRound.deadline = block.timestamp + roundDuration;
+            return;
         }
+
+        if (_remainingPayoutSlots(uint8(roundIndex + 1)) != 0) revert InvalidState();
+        currentRoundIndex = memberCount - 1;
+        status = CommitteeStatus.COMPLETED;
+    }
+
+    /**
+     * @dev Finds the next pending eligible slot, marking only future slots whose own recipient
+     *      has been expelled. Previously settled and skipped rounds are left unchanged.
+     */
+    function _findNextEligibleScheduledRound(
+        uint8 afterRoundIndex
+    ) internal returns (bool found, uint8 nextRoundIndex) {
+        for (uint8 i = uint8(afterRoundIndex + 1); i < memberCount; ++i) {
+            Round storage candidate = rounds[i];
+            if (candidate.status == RoundStatus.SKIPPED_EXPELLED) continue;
+            if (candidate.status != RoundStatus.PENDING) revert InvalidState();
+
+            if (isExpelled[candidate.recipient]) {
+                candidate.status = RoundStatus.SKIPPED_EXPELLED;
+                continue;
+            }
+
+            return (true, i);
+        }
+
+        return (false, 0);
+    }
+
+    function _roundSourcesCleared(uint8 roundIndex) internal view returns (bool) {
+        for (uint8 i = 0; i < memberCount; ++i) {
+            address member = _payoutOrder[i];
+            if (
+                unallocatedCash[roundIndex][member] != 0 ||
+                unallocatedMemberCure[roundIndex][member] != 0 ||
+                unallocatedSponsorCure[roundIndex][member] != 0 ||
+                unallocatedSlashedCollateral[roundIndex][member] != 0
+            ) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
